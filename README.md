@@ -6,6 +6,20 @@
 - **Connectivity**: Samsung SCSC `mx140` Wi-Fi/BT (`wlbtd`, `libwifi-hal-slsi`, `libbt-vendor`) + Shannon 310 RIL
 - **Storage / Partitions**: Preserves stock `SM-J330F` partition table (`/vendor` inside `/system/vendor`, no separate `VENDOR` partition)
 
+## Galaxy A70 (`a70q`, SM-A705FN) Target
+
+This repository also carries a crDroid 17 port for the Galaxy A70, based on the
+`a70q-lineage` `lineage-22.2` device/vendor trees and the `upstream` 4.14.357
+kernel. The device trees are forward-ported to the Android 17 API by
+[`patches/a70q/`](patches/a70q/README.md); only the platform patches that remain
+valid on SM6150/4.14 are applied (see the compatibility table there).
+
+```bash
+DEVICE=a70q WORKDIR=/mnt/storage/crdroid-17.0 ./sync_and_build.sh
+```
+
+The CircleCI pipeline in `.circleci/` is still j3y17lte-only.
+
 ## Free Local Build (`$0`, reuses existing `~/lineage-23.2` objects)
 
 ```bash
