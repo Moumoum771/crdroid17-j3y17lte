@@ -92,10 +92,10 @@ index 130483c..8215f58 100755
  # WiFi
  BOARD_WLAN_DEVICE := qcwcn
 diff --git a/common.mk b/common.mk
-index d8750f4..bfdb67e 100755
+index d8750f4..0cc3f5b 100755
 --- a/common.mk
 +++ b/common.mk
-@@ -37,6 +37,22 @@ PRODUCT_ENFORCE_RRO_TARGETS := \
+@@ -37,6 +37,25 @@ PRODUCT_ENFORCE_RRO_TARGETS := \
  PRODUCT_AAPT_CONFIG := normal
  PRODUCT_AAPT_PREF_CONFIG := xxhdpi
  
@@ -104,21 +104,24 @@ index d8750f4..bfdb67e 100755
 +# no dma-buf heaps, and the blobs were built against ION.
 +$(call soong_config_set_bool,libion,legacy_impl,true)
 +
-+# Android 17 no longer ships these libs in the vendor namespace and the
-+# lineage-22.2 vendor repo does not contain the stock copies, so build the
-+# platform modules (same set as the LineageOS sm7125 24.0 tree).
-+PRODUCT_PACKAGES += \
-+    libcrypto_shim.vendor \
-+    libprocessgroup.vendor
-+
 +# Android 17's VINTF kernel requirements assume a 5.x kernel; this device runs
 +# 4.14 and the bootloader validates the boot image, not the OTA manifest.
 +PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
 +
++# Shared libs the A16 vendor namespace no longer provides, vendored so the
++# prebuilt blobs that NEED them can link:
++# - libcrypto_shim: provides the BoringSSL CBS_* symbols removed upstream;
++#   the widevine blobs (libwvhidl/libwvdrmengine) are patchelf'd to NEED it.
++# - libprocessgroup (vendor variant): NEEDED by libgps.utils.so (loc_launcher);
++#   not auto-installed because the GPS blobs are plain PRODUCT_COPY_FILES.
++PRODUCT_COPY_FILES += \
++    vendor/samsung/sm6150-common/proprietary/vendor/lib/libcrypto_shim.so:$(TARGET_COPY_OUT_VENDOR)/lib/libcrypto_shim.so \
++    vendor/samsung/sm6150-common/proprietary/vendor/lib64/libprocessgroup.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libprocessgroup.so
++
  # Permissions
  PRODUCT_COPY_FILES += \
      frameworks/native/data/etc/android.hardware.audio.low_latency.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.low_latency.xml \
-@@ -119,10 +135,6 @@ PRODUCT_COPY_FILES += \
+@@ -119,10 +138,6 @@ PRODUCT_COPY_FILES += \
      $(TOPDIR)frameworks/av/services/audiopolicy/config/default_volume_tables.xml:/$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
      $(TOPDIR)frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:/$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
  
@@ -129,7 +132,7 @@ index d8750f4..bfdb67e 100755
  # Bluetooth
  PRODUCT_PACKAGES += \
      vendor.qti.hardware.bluetooth_audio@2.0.vendor \
-@@ -257,7 +269,7 @@ $(call soong_config_set,samsungVars,target_keymaster4_library,//vendor/samsung/s
+@@ -257,7 +272,7 @@ $(call soong_config_set,samsungVars,target_keymaster4_library,//vendor/samsung/s
  
  # LiveDisplay
  PRODUCT_PACKAGES += \
@@ -138,7 +141,7 @@ index d8750f4..bfdb67e 100755
  
  # Media
  PRODUCT_COPY_FILES += \
-@@ -426,7 +438,7 @@ PRODUCT_PACKAGES += \
+@@ -426,7 +441,7 @@ PRODUCT_PACKAGES += \
  
  # Touch
  PRODUCT_PACKAGES += \
@@ -971,6 +974,18 @@ index 234b4d2..e1d7ea1 100755
      <hal format="hidl">
          <name>vendor.qti.gnss</name>
          <transport>hwbinder</transport>
+diff --git a/proprietary-files.txt b/proprietary-files.txt
+index f9a0692..287db86 100755
+--- a/proprietary-files.txt
++++ b/proprietary-files.txt
+@@ -803,6 +803,7 @@ vendor/lib64/libnanopb.so
+ vendor/lib64/libsensorlistener.so
+ vendor/lib64/libsensorndkbridge.so
+ vendor/lib64/libsensorslog.so
++vendor/lib64/libsqlite.so
+ vendor/lib64/libssc.so
+ vendor/lib64/libssc_default_listener.so
+ vendor/lib64/sensors.grip.so
 diff --git a/sepolicy/vendor/file.te b/sepolicy/vendor/file.te
 index 30afdf0..a324842 100644
 --- a/sepolicy/vendor/file.te

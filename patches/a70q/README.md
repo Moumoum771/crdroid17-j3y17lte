@@ -12,8 +12,8 @@ Lineage 24.0) tree in this repository for the Galaxy A70 instead of the J3.
 | `device/samsung/a70q` | `a70q-lineage/android_device_samsung_a70q` | `lineage-22.2` | `7a03081` (2025-06-28) |
 | `device/samsung/sm6150-common` | `a70q-lineage/android_device_samsung_sm6150-common` | `lineage-22.2` | `6fd8cb6` (2025-06-28) |
 | `kernel/samsung/sm6150` | `a70q-lineage/android_kernel_samsung_sm6150` | `upstream` | `04d2cc7bf` (2026-07-10), Linux 4.14.357 |
-| `vendor/samsung/a70q` | `a70q-lineage/proprietary_vendor_samsung_a70q` | `lineage-22.2` | `f216ce7` (2025-09-01) |
-| `vendor/samsung/sm6150-common` | `a70q-lineage/proprietary_vendor_samsung_sm6150-common` | `lineage-22.2` | `1566fdd` (2025-09-01) |
+| `vendor/samsung/a70q` | `samsung-a70q/vendor_samsung_a70q` | `lineage-23.0` | `ce61d97` (2024-02-25) |
+| `vendor/samsung/sm6150-common` | `samsung-a70q/vendor_samsung_sm6150-common` | `lineage-23.0` | `affd6fd` (2026-06-29) |
 | `hardware/samsung` | `crdroidandroid/android_hardware_samsung` | `17.0` | — |
 
 `device/lineage/sepolicy`, `device/qcom/sepolicy_vndr/legacy-um`,
@@ -53,13 +53,10 @@ are intentionally not duplicated here.
   kernel requirements assume 5.x; this device ships 4.14.
 - `TARGET_KERNEL_ARCH` / `TARGET_KERNEL_HEADER_ARCH` dropped (derived from
   `TARGET_ARCH` by the Android 17 kernel build).
-- `libcrypto_shim.vendor` and `libprocessgroup.vendor` are installed from the
-  platform. The upstream `lineage-23.0` tree instead copies the stock
-  `libcrypto_shim.so` and `libprocessgroup.so` from its vendor repo, but the
-  `lineage-22.2` vendor repo pinned here does not contain those blobs. The
-  `vendor/lib64/libsqlite.so` line added by the upstream tree is dropped as
-  well: those blobs do not exist in the `lineage-22.2` vendor repo and were not
-  needed by the 22.2 build.
+- `libcrypto_shim.so`, `libprocessgroup.so` (as product copies) and
+  `vendor/lib64/libsqlite.so` are the stock A16 vendor libraries. They are
+  present in the `lineage-23.0` vendor trees pinned here, and the A16 tree's
+  `libcrypto_shim`/`libprocessgroup` product copies are kept unchanged.
 
 `device/samsung/a70q` needs **no** patch: its `lineage-22.2` and `lineage-23.0`
 contents are identical.
@@ -109,8 +106,8 @@ patches/a70q/apply_a70q.sh /mnt/storage/crdroid-17.0
 source build/envsetup.sh && breakfast a70q userdebug && mka bacon
 ```
 
-The a70q-lineage vendor repositories are already populated with blobs, so no
-`extract-files` step and no stock firmware dump is needed.
+The `samsung-a70q` `lineage-23.0` vendor repositories are already populated with
+blobs, so no `extract-files` step and no stock firmware dump is needed.
 
 ## Known risks / unverified
 
@@ -123,22 +120,26 @@ has been compiled yet:
    July 2026. It is expected to build with the crDroid 17 prebuilt clang, but
    4.14 trees often need small `-Wno-*`/`LLVM=1` fixups. This is the most
    likely first build failure.
-2. **Widevine.** The `lineage-22.2` vendor blobs are not patchelf'd for the
-   A17 BoringSSL symbol removal. If `libwvhidl`/`libwvdrmengine` fail to load,
-   either switch the two vendor projects to `samsung-a70q/*` `lineage-23.0`
-   (which contains the patched widevine blobs plus `libcrypto_shim`,
-   `libprocessgroup`, `libsqlite`) or run `extract-files` against a stock
+2. **Widevine / BoringSSL shim.** The pinned `samsung-a70q` `lineage-23.0`
+   vendor trees ship the A16-era widevine stack: `vendor/lib/libwvhidl.so`,
+   `vendor/lib/mediadrm/libwvdrmengine.so`, `libcrypto_shim.so` (the BoringSSL
+   `CBS_*` shim), and the
+   `vendor.samsung.hardware.security.widevine.keyprov@1.0-service` /
+   `wvkprov` pair that the device tree declares. If DRM still fails at runtime,
+   the remaining fallback is a fresh `extract-files` run against a stock
    `A705FNXXU5DWB4` dump with the forward-port patch applied.
 3. **VINTF.** HIDL `android.hardware.*` blobs (camera, audio, GNSS, RIL) are
    still used; crDroid 17 keeps HIDL support, but `checkvintf` may warn about
    legacy HAL versions. Warnings are expected, hard failures would show up in
    the first build.
-4. **Sensors/GPS.** `libprocessgroup.vendor` is now provided by the platform
-   because the stock copy is missing from the pinned vendor repo. If
-   `libgps.utils` still fails to load, or if `libssc` complains about
-   `libsqlite.so`, switch the two vendor projects to `samsung-a70q/*`
-   `lineage-23.0`: those repositories contain the stock `libprocessgroup.so`,
-   `libsqlite.so` and `libcrypto_shim.so` that the upstream A16 tree uses.
+4. **Camera extras.** The A16 vendor cleanup that produced the `lineage-23.0`
+   repositories dropped 18 blobs that the `lineage-22.2` tree still shipped
+   (`libarcsoft_stereodistancemeasure`, `libhigh_dynamic_range*`,
+   `libBeauty_v4.camera.samsung`, `libcacertclient`, the QCC/QDMA file agents,
+   `libantradio`, ...). The A16/A17 device tree does not reference them and the
+   `lineage-23.0` repositories are generated from that device tree, so this is
+   expected. A missing live-focus/stereo camera feature would point here; the
+   `lineage-22.2` vendor trees are a superset for those files.
 
 ## Verification checklist for the first build
 

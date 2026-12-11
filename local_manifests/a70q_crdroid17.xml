@@ -2,13 +2,21 @@
 <!--
   Samsung Galaxy A70 (a70q, SM-A705FN) on crDroid 17.0 (Android 17 / Lineage 24.0)
 
-  The device trees are the a70q-lineage lineage-22.2 (Android 15) trees. They are
+  Device trees are the a70q-lineage lineage-22.2 (Android 15) trees. They are
   forward-ported to the Android 17 device-tree API at sync time by
-  patches/a70q/a70q-sm6150-common-a17-forward-port.patch (one patch against the
-  pinned lineage-22.2 revision, see patches/a70q/README.md).
+  patches/a70q/a70q-sm6150-common-a17-forward-port.patch; the a70q device tree
+  itself is unchanged between 22.2 and 23.0.
 
-  hardware/samsung comes from crDroid 17.0. The lineage-22.2 copy that the
-  a70q-lineage trees used is not API-compatible with Lineage 24.0: it does not
+  Vendor blobs come from the samsung-a70q lineage-23.0 repositories. The
+  lineage-22.2 vendor trees are an older, smaller A15 blob set: they predate the
+  A16 vendor cleanup (legacy camera provider, soundtrigger, widevine keyprov)
+  and lack libcrypto_shim.so / libprocessgroup.so / libsqlite.so that the
+  forward-ported common tree needs. The 23.0 trees match the A16/A17
+  device-tree expectations and are a superset of 22.2 except for 18 unused
+  camera/telephony extras that the A16 tree no longer references.
+
+  hardware/samsung comes from crDroid 17.0. The lineage-22.2 copy used by the
+  a70q-lineage trees is not API-compatible with Lineage 24.0: it does not
   provide the soong_config namespaces (samsungCameraVars, samsungVibratorVars,
   libinit, lineage_health, ...) that the A17 trees use.
 
@@ -18,6 +26,7 @@
 -->
 <manifest>
     <remote name="a70q-gh" fetch="https://github.com/a70q-lineage/" />
+    <remote name="samsung-a70q-gh" fetch="https://github.com/samsung-a70q/" />
     <remote name="crdroid-gh" fetch="https://github.com/crdroidandroid/" />
 
     <!-- Device trees: lineage-22.2 base, patched by patches/a70q -->
@@ -36,15 +45,17 @@
              remote="a70q-gh"
              revision="upstream" />
 
-    <!-- Prebuilt vendor blobs (SM-A705FN firmware) -->
+    <!-- Prebuilt vendor blobs: A16-cleaned set, superset of lineage-22.2
+         (includes libcrypto_shim.so, libprocessgroup.so, libsqlite.so and the
+         patchelf'd widevine blobs) -->
     <project path="vendor/samsung/a70q"
-             name="proprietary_vendor_samsung_a70q"
-             remote="a70q-gh"
-             revision="lineage-22.2" />
+             name="vendor_samsung_a70q"
+             remote="samsung-a70q-gh"
+             revision="lineage-23.0" />
     <project path="vendor/samsung/sm6150-common"
-             name="proprietary_vendor_samsung_sm6150-common"
-             remote="a70q-gh"
-             revision="lineage-22.2" />
+             name="vendor_samsung_sm6150-common"
+             remote="samsung-a70q-gh"
+             revision="lineage-23.0" />
 
     <!-- Shared Samsung HALs, keymaster/vibrator and VINTF fragments -->
     <project path="hardware/samsung"

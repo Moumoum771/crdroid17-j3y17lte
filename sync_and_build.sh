@@ -57,9 +57,10 @@ repo sync -c -j"${SYNC_JOBS}" --no-clone-bundle --no-tags --force-sync
 if [ "${DEVICE}" = "a70q" ]; then
     echo "[*] Applying A70q forward-port + compatible Android 17 patches..."
     "${META_DIR}/patches/a70q/apply_a70q.sh" "${WORKDIR}"
-    # The a70q-lineage lineage-22.2 vendor repositories already contain the
-    # extracted blobs; nothing is pulled from a stock dump here.
-    echo "[*] Using prebuilt a70q vendor blobs (no extraction step)."
+    # The samsung-a70q lineage-23.0 vendor repositories already contain the
+    # A16-cleaned blob set (incl. libcrypto_shim.so, libprocessgroup.so,
+    # libsqlite.so and the widevine keyprov service); no stock dump needed.
+    echo "[*] Using prebuilt a70q vendor blobs from samsung-a70q lineage-23.0 (no extraction step)."
 else
     echo "[*] Applying Android 17 Linux 3.18 compatibility patches..."
     "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
