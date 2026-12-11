@@ -1,5 +1,5 @@
 diff --git a/BoardConfigCommon.mk b/BoardConfigCommon.mk
-index 130483c..8215f58 100755
+index 130483c..f72a6fe 100755
 --- a/BoardConfigCommon.mk
 +++ b/BoardConfigCommon.mk
 @@ -60,6 +60,10 @@ BOARD_AVB_RECOVERY_ROLLBACK_INDEX_LOCATION := 1
@@ -40,7 +40,7 @@ index 130483c..8215f58 100755
  TARGET_USES_FOD_ZPOS := true
  TARGET_SEC_FP_REQUEST_FORCE_CALIBRATE := true
  TARGET_SEC_FP_REQUEST_TOUCH_EVENT := true
-@@ -131,24 +133,25 @@ BOARD_VENDOR_QCOM_LOC_PDK_FEATURE_SET := false
+@@ -131,26 +133,29 @@ BOARD_VENDOR_QCOM_LOC_PDK_FEATURE_SET := false
  DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE := \
      $(COMMON_PATH)/framework_compatibility_matrix.xml \
      hardware/qcom-caf/common/vendor_framework_compatibility_matrix.xml \
@@ -68,13 +68,17 @@ index 130483c..8215f58 100755
  # Media
  TARGET_USES_MEDIA_EXTENSIONS := true
 -TARGET_USES_ION := true
+ TARGET_DISABLED_UBWC := true
+ 
++# ION
 +# Android 17: TARGET_USES_ION was replaced by the libion soong config. The
 +# 4.14 kernel has no dma-buf heaps, so libion must keep its /dev/ion backend
 +# (see common.mk and the device/lineage/sepolicy/libion include below).
- TARGET_DISABLED_UBWC := true
- 
++
  # Partitions
-@@ -207,6 +210,7 @@ VENDOR_SECURITY_PATCH := 2023-02-01
+ BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE := ext4
+ BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
+@@ -207,6 +212,7 @@ VENDOR_SECURITY_PATCH := 2023-02-01
  # SELinux
  TARGET_SEPOLICY_DIR := msmsteppe
  include device/qcom/sepolicy_vndr/SEPolicy.mk
@@ -82,7 +86,7 @@ index 130483c..8215f58 100755
  
  SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(COMMON_PATH)/sepolicy/private
  SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += $(COMMON_PATH)/sepolicy/public
-@@ -218,7 +222,7 @@ TARGET_LD_SHIM_LIBS := \
+@@ -218,7 +224,7 @@ TARGET_LD_SHIM_LIBS := \
      /system/vendor/lib64/libsec-ril-dsds.so|libcutils_shim.so
  
  # Vibrator

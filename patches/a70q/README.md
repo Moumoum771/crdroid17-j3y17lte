@@ -109,6 +109,41 @@ source build/envsetup.sh && breakfast a70q userdebug && mka bacon
 The `samsung-a70q` `lineage-23.0` vendor repositories are already populated with
 blobs, so no `extract-files` step and no stock firmware dump is needed.
 
+## What was verified while porting
+
+- `a70q-sm6150-common-a17-forward-port.patch` applies cleanly to a pristine
+  `6fd8cb6` `sm6150-common` checkout with an LF working tree; `apply_a70q.sh`
+  prints `[OK]` on the first run and `[SKIP]` on the second.
+- `local_manifests/a70q_crdroid17.xml` parses and resolves all six projects.
+- `bash -n` passes on `sync_and_build.sh`, `patches/apply_patches.sh` and
+  `patches/a70q/apply_a70q.sh`.
+- The ION wiring matches the LineageOS 24.0 `sm7125-common` tree exactly:
+  `include device/lineage/sepolicy/libion/sepolicy.mk` in
+  `BoardConfigCommon.mk` plus
+  `$(call soong_config_set_bool,libion,legacy_impl,true)` in `common.mk`.
+  crDroid 17.0's `default.xml` already pins `system/memory/libion` to
+  `LineageOS/android_system_memory_libion`, so the `ion_legacy.c` /
+  `include_legacy` branch is available to select.
+- `hardware/samsung` 17.0 provides every module the patched tree requests
+  (`android.hardware.health-service.samsung[-recovery]`,
+  `android.hardware.sensors-service.samsung-multihal`,
+  `android.hardware.vibrator-service.samsung`, the legacy camera provider 2.4,
+  fingerprint, `android.hardware.keymaster@4.0-service.samsung`,
+  `libudfps_extension.samsung`, `SamsungDAP`, `SamsungDoze`).
+- The `lineage_health` soong config keys are consumed by
+  `vendor.lineage.health-service.default` in `hardware/lineage/interfaces`
+  (also part of the crDroid 17.0 manifest), so charging control stays wired.
+- The pinned `samsung-a70q` `lineage-23.0` vendor trees contain
+  `libcrypto_shim.so`, `libprocessgroup.so`, `libsqlite.so` (installed by the
+  generated vendor makefile), the widevine stack
+  (`vendor/lib/libwvhidl.so`, `vendor/lib/mediadrm/libwvdrmengine.so`) and the
+  keyprov service declared in `manifest.xml`.
+
+Not verified: any compile. The platform patches in the `a70q` profile
+(`build_soong`, `frameworks_base`, `vendor_lineage`) are only triaged here —
+they are applied against a real crDroid 17.0 tree for the first time during the
+first build.
+
 ## Known risks / unverified
 
 This port was assembled **without an Android build environment** (the machine

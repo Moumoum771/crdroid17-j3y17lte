@@ -9,8 +9,9 @@
 ## Galaxy A70 (`a70q`, SM-A705FN) Target
 
 This repository also carries a crDroid 17 port for the Galaxy A70, based on the
-`a70q-lineage` `lineage-22.2` device/vendor trees and the `upstream` 4.14.357
-kernel. The device trees are forward-ported to the Android 17 API by
+`a70q-lineage` `lineage-22.2` device trees, the `samsung-a70q` `lineage-23.0`
+vendor blobs and the `a70q-lineage` `upstream` 4.14.357 kernel. The device trees
+are forward-ported to the Android 17 API by
 [`patches/a70q/`](patches/a70q/README.md); only the platform patches that remain
 valid on SM6150/4.14 are applied (see the compatibility table there).
 
