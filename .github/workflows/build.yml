@@ -56,8 +56,10 @@ on:
 
 concurrency:
   group: crdroid17-${{ inputs.mode }}-${{ inputs.device }}
-  # Never cancel a multi-hour build by accident.
-  cancel-in-progress: false
+  # Same device + mode only, so a fresh dispatch supersedes a stale one. A
+  # runner that dies (OOM) can leave its run stuck in "in progress" for a long
+  # time; with cancel-in-progress: false the next dispatch would queue forever.
+  cancel-in-progress: true
 
 permissions:
   contents: write
