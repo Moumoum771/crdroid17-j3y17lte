@@ -62,7 +62,7 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze ${{ matrix.device }}
+    name: Analyze (product config + Soong/Kati, no compile)
     if: inputs.mode == 'analyze'
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 340
@@ -113,7 +113,7 @@ jobs:
           retention-days: 7
 
   build:
-    name: Build ${{ matrix.device }}
+    name: Build (full ROM)
     if: inputs.mode == 'full'
     runs-on: ${{ inputs.runner == 'hosted' && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 720
