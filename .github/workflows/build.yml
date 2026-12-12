@@ -76,7 +76,7 @@ jobs:
       BUILD_JOBS: ${{ inputs.build_jobs }}
       CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Select build volume and artifact directory
         run: .circleci/select_volume.sh
@@ -105,7 +105,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.device }}-analyze-run-${{ github.run_number }}
           path: ${{ env.ARTIFACTS_DIR }}
@@ -127,7 +127,7 @@ jobs:
       BUILD_JOBS: ${{ inputs.build_jobs }}
       CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Select build volume and artifact directory
         run: .circleci/select_volume.sh
@@ -161,7 +161,7 @@ jobs:
 
       - name: Upload build artifacts and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.device }}-crdroid17-run-${{ github.run_number }}
           path: ${{ env.ARTIFACTS_DIR }}
