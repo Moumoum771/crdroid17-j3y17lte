@@ -66,7 +66,7 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (product config + Soong/Kati, no compile)
+    name: Analyze (product config, no compile)
     if: inputs.mode == 'analyze'
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 350
