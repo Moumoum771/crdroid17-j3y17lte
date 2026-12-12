@@ -536,7 +536,7 @@ prune_heavy_media_payloads() {
         [ -d "${ddir}" ] || continue
         find "${ddir}" -type f -size +16k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
+    done
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
         local wv_archs
         if [ "${ARM64_ONLY}" = "true" ]; then
