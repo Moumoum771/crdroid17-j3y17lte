@@ -1,0 +1,202 @@
+name: Validate
+
+# Fast checks that fit on a GitHub-hosted runner (no ROM compile):
+#   - every shell script parses, every patch/script is LF
+#   - manifests are valid XML and every project/revision still exists upstream
+#   - every patch still applies to the branch it targets upstream
+#
+# The a70q patches are checked against the live crDroid 17.0 HEAD, so the weekly
+# run also catches upstream drift before it breaks a multi-hour build.
+# Full ROM builds live in build.yml (self-hosted only).
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Scripts and patch files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell scripts parse
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            bash -n "$f" || { echo "syntax error: $f"; rc=1; }
+          done < <(git ls-files '*.sh')
+          [ "${rc}" -eq 0 ] && echo "bash -n: all scripts parse"
+          exit "${rc}"
+
+      - name: Text files use LF
+        run: |
+          bad=0
+          while IFS= read -r f; do
+            if grep -q $'\r' "$f"; then
+              echo "CRLF line endings: $f"
+              bad=1
+            fi
+          done < <(git ls-files '*.sh' '*.patch' '*.xml' '*.yml' '*.md')
+          [ "${bad}" -eq 0 ] && echo "all tracked scripts, patches, manifests and workflows are LF"
+          exit "${bad}"
+
+      - name: Invoked scripts are executable
+        run: |
+          bad=0
+          for f in patches/apply_patches.sh patches/a70q/apply_a70q.sh \
+                   .circleci/build_crdroid17.sh .circleci/select_volume.sh \
+                   sync_and_build.sh; do
+            mode="$(git ls-files -s -- "$f" | awk '{print $1}')"
+            if [ "${mode}" != "100755" ]; then
+              echo "$f is mode ${mode:-missing}, expected 100755"
+              bad=1
+            fi
+          done
+          [ "${bad}" -eq 0 ] && echo "all directly invoked scripts are 100755"
+          exit "${bad}"
+
+      - name: Patch files are well formed
+        run: |
+          bad=0
+          while IFS= read -r p; do
+            [ -s "$p" ] || { echo "empty patch: $p"; bad=1; continue; }
+            if ! grep -q '^diff --git ' "$p"; then
+              echo "no 'diff --git' header: $p"
+              bad=1
+            fi
+            if ! git apply --stat "$p" >/dev/null 2>&1; then
+              echo "git cannot parse: $p"
+              bad=1
+            fi
+          done < <(git ls-files '*.patch')
+          [ "${bad}" -eq 0 ] && echo "all patches parse with git apply --stat"
+          exit "${bad}"
+
+  manifests:
+    name: Manifests and upstream refs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Every manifest project and revision exists
+        run: |
+          rc=0
+          for xml in local_manifests/*.xml; do
+            echo "=== ${xml}"
+            projects="$(python3 - "$xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          remotes = {r.get("name"): r.get("fetch") for r in root.iter("remote")}
+          for p in root.iter("project"):
+              url = remotes[p.get("remote")] + p.get("name")
+              print(p.get("path"), url, p.get("revision"))
+          PY
+            )"
+            if [ -z "${projects}" ]; then
+              echo "no projects parsed from ${xml}"
+              rc=1
+              continue
+            fi
+            while read -r path url rev; do
+              [ -n "${path}" ] || continue
+              if git ls-remote --exit-code "${url}" "${rev}" >/dev/null 2>&1; then
+                echo "  [OK]   ${path} @ ${rev}"
+              else
+                echo "  [FAIL] ${path} -> ${url} (${rev})"
+                rc=1
+              fi
+            done <<<"${projects}"
+          done
+          exit "${rc}"
+
+  patches:
+    name: Patches apply to upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: a70q device-tree forward port applies to pinned sm6150-common
+        run: |
+          PROBE="${RUNNER_TEMP}/patch-probe"
+          mkdir -p "${PROBE}"
+          # Pinned to the exact commit the patch was generated against; the
+          # branch head may move, the pin must not.
+          pin=6fd8cb6
+          git init -q "${PROBE}/sm6150-common"
+          git -C "${PROBE}/sm6150-common" remote add origin \
+            https://github.com/a70q-lineage/android_device_samsung_sm6150-common.git
+          git -C "${PROBE}/sm6150-common" fetch -q --depth 1 origin "${pin}"
+          git -C "${PROBE}/sm6150-common" checkout -q FETCH_HEAD
+          git -C "${PROBE}/sm6150-common" log -1 --format='pinned sm6150-common = %H %s'
+          git -C "${PROBE}/sm6150-common" apply \
+            "${GITHUB_WORKSPACE}/patches/a70q/a70q-sm6150-common-a17-forward-port.patch"
+          echo "[OK] forward port applies to ${pin}"
+          git -C "${PROBE}/sm6150-common" diff --stat | tail -n 3
+
+      - name: a70q platform patches apply to crDroid 17.0 HEAD
+        run: |
+          PROBE="${RUNNER_TEMP}/patch-probe"
+          mkdir -p "${PROBE}"
+          bad=0
+          check() {
+            local path="$1" url="$2" branch="$3" patch="$4"
+            local dest="${PROBE}/${path}"
+            mkdir -p "$(dirname "${dest}")"
+            local paths
+            paths="$(grep '^diff --git ' "${GITHUB_WORKSPACE}/patches/${patch}" \
+              | awk '{print $3}' | sed 's|^a/||')"
+            echo "=== ${patch} -> ${path} (${branch})"
+            if ! git clone -q --depth 1 --filter=blob:none --sparse \
+                -b "${branch}" "${url}" "${dest}" 2>/dev/null; then
+              echo "  [FAIL] clone ${url} (${branch})"
+              bad=1
+              return
+            fi
+            # shellcheck disable=SC2086
+            if ! git -C "${dest}" sparse-checkout set --no-cone ${paths} >/dev/null 2>&1; then
+              echo "  [FAIL] sparse-checkout ${paths}"
+              bad=1
+              return
+            fi
+            if git -C "${dest}" apply --check "${GITHUB_WORKSPACE}/patches/${patch}"; then
+              echo "  [OK] applies"
+            else
+              echo "  [FAIL] does not apply"
+              bad=1
+            fi
+          }
+          check build/soong https://github.com/crdroidandroid/android_build_soong.git 17.0 build_soong.patch
+          check frameworks/base https://github.com/crdroidandroid/android_frameworks_base.git 17.0 frameworks_base.patch
+          check vendor/lineage https://github.com/crdroidandroid/android_vendor_crdroid.git 17.0 vendor_lineage.patch
+          exit "${bad}"
+
+      - name: Patch profiles reference existing files
+        run: |
+          # apply_patches.sh resolves each PAIRS entry to patches/<file>.
+          bad=0
+          while IFS= read -r p; do
+            [ -n "${p}" ] || continue
+            if [ ! -s "patches/${p}" ]; then
+              echo "missing patch referenced by apply_patches.sh: ${p}"
+              bad=1
+            fi
+          done < <(sed -n 's/^[[:space:]]*"[^|"]*|\([^"]*\.patch\)"/\1/p' patches/apply_patches.sh)
+          [ "${bad}" -eq 0 ] && echo "all patches referenced by apply_patches.sh exist"
+          exit "${bad}"

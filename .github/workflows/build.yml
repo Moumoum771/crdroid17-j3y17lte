@@ -1,11 +1,41 @@
-name: Build crDroid 17 (SM-J330F / j3y17lte)
+name: Build crDroid 17
+
+# Two modes, both kicked off by hand (nothing here runs on push; push/PR
+# validation lives in ci.yml):
+#
+#   analyze  resolve the product config and generate the Soong/Kati graph with
+#            --skip-ninja (no compile). Fits a GitHub-hosted runner (~2-3 h) and
+#            catches missing repos, patch drift, product inheritance and
+#            module/VINTF errors.
+#   full     complete ROM compile + ZIP. Needs a self-hosted runner: a full
+#            crDroid 17 build does not fit 4 vCPU / 16 GiB / 6 h / ~80 GB.
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
+      device:
+        description: "Target device"
+        type: choice
+        options:
+          - a70q
+          - j3y17lte
+          - both
+        default: a70q
+      mode:
+        description: "analyze = no ROM compile (hosted), full = complete ROM + ZIP (self-hosted)"
+        type: choice
+        options:
+          - analyze
+          - full
+        default: analyze
+      runner:
+        description: "Where to run: auto = hosted for analyze, self-hosted for full"
+        type: choice
+        options:
+          - auto
+          - hosted
+          - self-hosted
+        default: auto
       build_variant:
         description: "Build variant"
         type: choice
@@ -23,60 +53,99 @@ on:
         default: true
 
 concurrency:
-  group: crdroid17-${{ github.ref }}
-  cancel-in-progress: true
+  group: crdroid17-${{ inputs.mode }}-${{ inputs.device }}
+  # Never cancel a multi-hour build by accident.
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  build-crdroid17:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
+  analyze:
+    name: Analyze ${{ matrix.device }}
+    if: inputs.mode == 'analyze'
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ inputs.device == 'both' && fromJSON('["a70q","j3y17lte"]') || fromJSON(format('["{0}"]', inputs.device)) }}
     env:
-      BUILD_VARIANT: ${{ inputs.build_variant || 'userdebug' }}
-      BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
-      CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols == false && 'false' || 'true' }}
-
+      DEVICE: ${{ matrix.device }}
+      BUILD_VARIANT: ${{ inputs.build_variant }}
+      BUILD_JOBS: ${{ inputs.build_jobs }}
+      CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols && 'true' || 'false' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Select optimal build volume
-        run: |
-          echo "ARTIFACTS_DIR=${{ runner.temp }}/artifacts" >> "${GITHUB_ENV}"
-          mkdir -p "${{ runner.temp }}/artifacts"
-          df -h / /mnt
-          root_dev="$(stat -c '%d' /)"
-          mnt_dev="$(stat -c '%d' /mnt 2>/dev/null || echo "${root_dev}")"
-          if [ "${root_dev}" != "${mnt_dev}" ]; then
-            mnt_total="$(df -BG --output=size /mnt | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
-            root_total="$(df -BG --output=size / | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
-            if [ "${mnt_total}" -ge "${root_total}" ]; then
-              sudo mkdir -p /mnt/crdroid-17.0 /mnt/.ccache
-              sudo chown -R "$(id -u):$(id -g)" /mnt/crdroid-17.0 /mnt/.ccache
-              echo "WORKDIR=/mnt/crdroid-17.0" >> "${GITHUB_ENV}"
-              echo "CCACHE_DIR=/mnt/.ccache" >> "${GITHUB_ENV}"
-              echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
-              exit 0
-            fi
-          fi
-          mkdir -p "${{ runner.temp }}/.ccache"
-          echo "WORKDIR=${{ runner.temp }}/crdroid-17.0" >> "${GITHUB_ENV}"
-          echo "CCACHE_DIR=${{ runner.temp }}/.ccache" >> "${GITHUB_ENV}"
-          echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
+      - name: Select build volume and artifact directory
+        run: .circleci/select_volume.sh
 
       - name: Prepare VM, reclaim disk bloat, configure zram/swap, install deps
+        timeout-minutes: 40
         run: |
-          chmod +x .circleci/build_crdroid17.sh patches/apply_patches.sh sync_and_build.sh
+          chmod +x .circleci/build_crdroid17.sh .circleci/select_volume.sh \
+            patches/apply_patches.sh patches/a70q/apply_a70q.sh sync_and_build.sh
           .circleci/build_crdroid17.sh prep
 
-      - name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
+      - name: Shallow sync crDroid 17.0, apply ${{ matrix.device }} patches, prune
+        timeout-minutes: 200
         run: .circleci/build_crdroid17.sh sync
 
-      - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
+      - name: Analyze product config and Soong/Kati graph
+        id: analyze_step
+        timeout-minutes: 90
+        run: .circleci/build_crdroid17.sh analyze
+
+      - name: Collect diagnostics
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.analyze_step.outcome }}
+        run: .circleci/build_crdroid17.sh collect
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.device }}-analyze-run-${{ github.run_number }}
+          path: ${{ env.ARTIFACTS_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.device }}
+    if: inputs.mode == 'full'
+    runs-on: ${{ inputs.runner == 'hosted' && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 720
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ inputs.device == 'both' && fromJSON('["a70q","j3y17lte"]') || fromJSON(format('["{0}"]', inputs.device)) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      BUILD_VARIANT: ${{ inputs.build_variant }}
+      BUILD_JOBS: ${{ inputs.build_jobs }}
+      CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select build volume and artifact directory
+        run: .circleci/select_volume.sh
+
+      - name: Prepare VM, reclaim disk bloat, configure zram/swap, install deps
+        timeout-minutes: 40
+        run: |
+          chmod +x .circleci/build_crdroid17.sh .circleci/select_volume.sh \
+            patches/apply_patches.sh patches/a70q/apply_a70q.sh sync_and_build.sh
+          .circleci/build_crdroid17.sh prep
+
+      - name: Shallow sync crDroid 17.0, apply ${{ matrix.device }} patches, prune
+        timeout-minutes: 240
+        run: .circleci/build_crdroid17.sh sync
+
+      - name: Build crDroid 17 (${{ matrix.device }}) and stage ZIP
         id: build_step
-        timeout-minutes: 322
+        timeout-minutes: 540
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -94,7 +163,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: j3y17lte-crdroid17-run-${{ github.run_number }}
+          name: ${{ matrix.device }}-crdroid17-run-${{ github.run_number }}
           path: ${{ env.ARTIFACTS_DIR }}
           if-no-files-found: warn
           retention-days: 7

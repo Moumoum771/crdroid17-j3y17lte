@@ -1,6 +1,10 @@
 version: 2.1
 
 parameters:
+  device:
+    type: enum
+    enum: ["a70q", "j3y17lte"]
+    default: "a70q"
   build_variant:
     type: enum
     enum: ["userdebug", "user"]
@@ -19,6 +23,7 @@ jobs:
     resource_class: large.gen2
     working_directory: ~/meta
     environment:
+      DEVICE: "<< pipeline.parameters.device >>"
       BUILD_VARIANT: "<< pipeline.parameters.build_variant >>"
       BUILD_JOBS: "<< pipeline.parameters.build_jobs >>"
       CLEAN_DEBUG_SYMBOLS: "<< pipeline.parameters.clean_debug_symbols >>"
@@ -28,14 +33,15 @@ jobs:
           name: Prepare VM, reclaim 150 GB disk bloat, and install dependencies
           no_output_timeout: 20m
           command: |
-            chmod +x .circleci/build_crdroid17.sh patches/apply_patches.sh sync_and_build.sh
+            chmod +x .circleci/build_crdroid17.sh .circleci/select_volume.sh \
+              patches/apply_patches.sh patches/a70q/apply_a70q.sh sync_and_build.sh
             .circleci/build_crdroid17.sh prep
       - run:
-          name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
+          name: Shallow sync crDroid 17.0, apply << pipeline.parameters.device >> patches, prune
           no_output_timeout: 60m
           command: .circleci/build_crdroid17.sh sync
       - run:
-          name: Build crDroid 17 (crdroid_j3y17lte) and stage ZIP
+          name: Build crDroid 17 (<< pipeline.parameters.device >>) and stage ZIP
           no_output_timeout: 90m
           command: .circleci/build_crdroid17.sh build
       - run:
@@ -44,7 +50,7 @@ jobs:
           command: .circleci/build_crdroid17.sh collect
       - store_artifacts:
           path: ~/artifacts
-          destination: j3y17lte-crdroid17
+          destination: << pipeline.parameters.device >>-crdroid17
 
 workflows:
   build-rom:

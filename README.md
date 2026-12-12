@@ -19,7 +19,41 @@ valid on SM6150/4.14 are applied (see the compatibility table there).
 DEVICE=a70q WORKDIR=/mnt/storage/crdroid-17.0 ./sync_and_build.sh
 ```
 
-The CircleCI pipeline in `.circleci/` is still j3y17lte-only.
+The build only needs what is committed here: `local_manifests/a70q_crdroid17.xml`
+(the five upstream repos plus `hardware/samsung` 17.0) and `patches/a70q/`. No
+external staging tree is required; the forward-port patch is byte-identical to
+the diff of the tree it was developed in.
+
+## GitHub Actions
+
+Two workflows, both device-parameterised:
+
+- [`ci.yml`](.github/workflows/ci.yml) runs on every push/PR (plus weekly, to
+  catch upstream drift): `bash -n` on all scripts, LF check on scripts/patches/
+  manifests, executable bits on directly invoked scripts, XML parse +
+  `git ls-remote` of every manifest project, and `git apply` of the a70q
+  forward port (pinned `6fd8cb6`) and the three a70q-profile platform patches
+  against live `17.0` HEAD (sparse/blob-filtered clones, ~20 MB).
+- [`build.yml`](.github/workflows/build.yml) is manual only
+  (`workflow_dispatch`), with `device` (`a70q`/`j3y17lte`/`both`) and `mode`:
+  - `analyze` resolves the product config and generates the Soong/Kati graph
+    with `--skip-ninja` (no compile). Fits a hosted runner, catches missing
+    repos, patch drift, product inheritance, module/VINTF errors.
+  - `full` builds the complete ROM + ZIP. Needs a self-hosted runner
+    (`[self-hosted, linux, x64]`): a full crDroid 17 build does not fit
+    4 vCPU / 16 GiB / 6 h / ~80 GB.
+
+Artifact, ccache and release names are per device
+(`<device>-crdroid17-run-<n>`, `crdroid17-<device>-ci-<n>`, `ccache-<device>.tar.zst`).
+
+## Free Cloud CI (`$0`, No Credit Card — CircleCI Free `large.gen2`)
+
+Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroid17.sh](.circleci/build_crdroid17.sh) configured for `ubuntu-2404:current` (`large.gen2`: 4 vCPU, 16 GiB RAM, 150 GB SSD, 5h limit — supported on CircleCI Free without a card). Set the `device` pipeline parameter to `a70q` (default) or `j3y17lte`.
+- Reclaims preinstalled VM caches/Docker bloat before sync (hosted runners only; skipped when `RUNNER_ENVIRONMENT=self-hosted`).
+- Shallow syncs `crdroidandroid/android` `17.0`, applies the device patch profile, stages prebuilt vendor blobs (a70q) or extracts SM-J330F + 64-bit Panfrost blobs (j3y17lte), then deletes `.repo`, `.git`, and non-build prebuilt payloads.
+- Compiles with `USE_CCACHE=0`, `SKIP_ABI_CHECKS=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
+- Uploads `crDroidAndroid-*.zip`, `.sha256sum`, `boot.img`, and `recovery.img` to CircleCI Artifacts (and optionally GitHub Releases if `GH_RELEASE_TOKEN` is set in CircleCI Project Settings -> Environment Variables).
+- `DEVICE=a70q|j3y17lte .circleci/build_crdroid17.sh sync|analyze|build|collect` works locally on any Linux box too.
 
 ## Free Local Build (`$0`, reuses existing `~/lineage-23.2` objects)
 
@@ -37,7 +71,7 @@ Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroi
 - Shallow syncs `crdroidandroid/android` `17.0`, applies Linux `3.18` patches, extracts SM-J330F + 64-bit Panfrost blobs, then deletes `.repo`, `.git`, and non-Linux prebuilt payloads.
 - Compiles with `USE_CCACHE=0`, `SKIP_ABI_CHECKS=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
 - Uploads `crDroidAndroid-*.zip`, `.sha256sum`, `boot.img`, and `recovery.img` to CircleCI Artifacts (and optionally GitHub Releases if `GH_RELEASE_TOKEN` is set in CircleCI Project Settings -> Environment Variables).
-- Include `[skip ci]` in commit messages for documentation-only edits to avoid triggering a full ROM build.
+- Pushes no longer start a ROM build; they only run the fast validation workflow. Use `[skip ci]` to skip even that.
 
 ## Credits & Upstream Sources
 - `ReQoRB` (`lineage-24.0` Exynos 7870 / `3.18.140` Android 17 framework/eBPF/Gralloc2 patches & common SELinux)

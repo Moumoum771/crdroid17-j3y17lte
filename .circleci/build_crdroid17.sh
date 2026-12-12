@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CI builder (GitHub Actions ubuntu-24.04 6h limit, or CircleCI; 4 vCPU, 16 GiB RAM)
-# Orchestrates clean arm64-only crDroid 17 (Android 16 / Lineage 24.0) build for SM-J330F (j3y17lte).
+# CI builder for crDroid 17.0 (Android 17 / Lineage 24.0).
+# Targets GitHub Actions ubuntu-24.04 (4 vCPU, 16 GiB, 6h limit) and CircleCI.
+#
+#   DEVICE=a70q     .circleci/build_crdroid17.sh sync|analyze|build|collect
+#   DEVICE=j3y17lte .circleci/build_crdroid17.sh sync|build|collect
+#
+# a70q (default) is the Galaxy A70: dual-ABI, 4.14 kernel built with clang,
+# prebuilt vendor blobs from samsung-a70q lineage-23.0.
+# j3y17lte is the legacy SM-J330F target: arm64-only, GCC 4.9 kernel, blobs
+# extracted from a stock dump.
 
 META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
@@ -11,6 +19,31 @@ BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
+DEVICE="${DEVICE:-a70q}"
+
+case "${DEVICE}" in
+    a70q)
+        DEVICE_MANIFEST="a70q_crdroid17.xml"
+        ARM64_ONLY="${ARM64_ONLY:-false}"
+        EXTRACT_BLOBS="${EXTRACT_BLOBS:-false}"
+        NEEDS_GCC49_KERNEL="${NEEDS_GCC49_KERNEL:-false}"
+        # sm6150-common is patched with git apply, so its .git must survive.
+        KEEP_GIT_REPOS="device/samsung/sm6150-common"
+        ;;
+    j3y17lte)
+        DEVICE_MANIFEST="j3y17lte_crdroid17.xml"
+        ARM64_ONLY="${ARM64_ONLY:-true}"
+        EXTRACT_BLOBS="${EXTRACT_BLOBS:-true}"
+        NEEDS_GCC49_KERNEL="${NEEDS_GCC49_KERNEL:-true}"
+        KEEP_GIT_REPOS=""
+        ;;
+    *)
+        echo "[-] Unsupported DEVICE '${DEVICE}' (expected a70q or j3y17lte)" >&2
+        exit 2
+        ;;
+esac
+# Read by prune_git_for_unpatched_repos (python3) to keep repos that get patched.
+export KEEP_GIT_REPOS
 
 ACTIVE_CLANG=""
 DEFAULT_CLANG=""
@@ -23,12 +56,10 @@ show_disk() {
     df -h / /mnt "${WORKDIR}" 2>/dev/null || df -h /
 }
 
-prep() {
-    echo "=== Host specs ==="
-    nproc
-    free -h
-    show_disk "initial"
-
+# GitHub-hosted runners ship ~30-40 GiB of unrelated toolchains/caches. Reclaim
+# them before the sync. Only for ephemeral hosted VMs: on a self-hosted runner
+# this would delete the host's JVMs, Android SDK, Docker state and package cache.
+reclaim_hosted_vm() {
     echo "[*] Reclaiming preinstalled VM bloat safely..."
     while sudo fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
         sleep 2
@@ -96,55 +127,79 @@ prep() {
     sudo swapoff -a 2>/dev/null || true
     sudo rm -f /swapfile /swap.img /mnt/swapfile 2>/dev/null || true
     sudo journalctl --vacuum-time=1m 2>/dev/null || true
+}
+
+prep() {
+    echo "=== Host specs ==="
+    nproc
+    free -h
+    show_disk "initial"
+
+    if [ "${RUNNER_ENVIRONMENT:-github-hosted}" != "self-hosted" ]; then
+        reclaim_hosted_vm
+    else
+        echo "[*] Self-hosted runner: skipping VM reclaim (keeps host toolchains and caches)."
+        sudo swapoff -a 2>/dev/null || true
+    fi
 
     mkdir -p "${WORKDIR}"
+    # Swap tuning is for the 16 GiB hosted VMs. On a self-hosted runner only do
+    # it when SWAP_FILE was set explicitly, so the host's own swap is untouched.
+    local do_swap=true
+    if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -z "${SWAP_FILE:-}" ]; then
+        do_swap=false
+        echo "[*] Self-hosted runner: keeping host swap/zram as configured (set SWAP_FILE to override)."
+    fi
+
     local swap_file="${SWAP_FILE:-/swapfile}"
     local swap_dir swap_dev work_dev avail_gb swap_gb=0
     swap_dir="$(dirname "${swap_file}")"
     swap_dev="$(stat -c '%d' "${swap_dir}" 2>/dev/null || echo 1)"
     work_dev="$(stat -c '%d' "${WORKDIR}" 2>/dev/null || echo "${swap_dev}")"
     avail_gb="$(df -BG --output=avail "${swap_dir}" 2>/dev/null | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
-    if [ "${swap_dev}" != "${work_dev}" ]; then
-        if [ "${avail_gb}" -ge 30 ]; then
-            swap_gb=14
-        elif [ "${avail_gb}" -ge 20 ]; then
-            swap_gb=10
+    if [ "${do_swap}" = "true" ]; then
+        if [ "${swap_dev}" != "${work_dev}" ]; then
+            if [ "${avail_gb}" -ge 30 ]; then
+                swap_gb=14
+            elif [ "${avail_gb}" -ge 20 ]; then
+                swap_gb=10
+            fi
+        else
+            if [ "${avail_gb}" -ge 100 ]; then
+                swap_gb=14
+            elif [ "${avail_gb}" -ge 85 ]; then
+                swap_gb=12
+            elif [ "${avail_gb}" -ge 70 ]; then
+                swap_gb=8
+            fi
         fi
-    else
-        if [ "${avail_gb}" -ge 100 ]; then
-            swap_gb=14
-        elif [ "${avail_gb}" -ge 85 ]; then
-            swap_gb=12
-        elif [ "${avail_gb}" -ge 70 ]; then
-            swap_gb=8
-        fi
-    fi
 
-    # Keep zram compact (3G) so compressed pages never starve kernel/runner RAM,
-    # spilling cold compiler/Soong pages onto SSD swapfile.
-    echo "[*] Configuring 3G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
-    if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 3G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 3G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 3G 2>/dev/null || true)"
-        if [ -n "${ZDEV}" ]; then
-            sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
+        # Keep zram compact (3G) so compressed pages never starve kernel/runner RAM,
+        # spilling cold compiler/Soong pages onto SSD swapfile.
+        echo "[*] Configuring 3G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
+        if sudo modprobe zram num_devices=1 2>/dev/null; then
+            ZDEV="$(sudo zramctl --find --size 3G --algorithm zstd 2>/dev/null \
+                || sudo zramctl --find --size 3G --algorithm lz4 2>/dev/null \
+                || sudo zramctl --find --size 3G 2>/dev/null || true)"
+            if [ -n "${ZDEV}" ]; then
+                sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
+            fi
         fi
+        if [ "${swap_gb}" -gt 0 ]; then
+            for method in fallocate dd; do
+                if [ "${method}" = "fallocate" ]; then
+                    sudo fallocate -l "${swap_gb}G" "${swap_file}" 2>/dev/null || continue
+                else
+                    sudo dd if=/dev/zero of="${swap_file}" bs=1M count="$((swap_gb * 1024))" status=none 2>/dev/null || break
+                fi
+                if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
+                    break
+                fi
+                sudo rm -f "${swap_file}"
+            done
+        fi
+        sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 vm.vfs_cache_pressure=200 vm.min_free_kbytes=131072 >/dev/null 2>&1 || true
     fi
-    if [ "${swap_gb}" -gt 0 ]; then
-        for method in fallocate dd; do
-            if [ "${method}" = "fallocate" ]; then
-                sudo fallocate -l "${swap_gb}G" "${swap_file}" 2>/dev/null || continue
-            else
-                sudo dd if=/dev/zero of="${swap_file}" bs=1M count="$((swap_gb * 1024))" status=none 2>/dev/null || break
-            fi
-            if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
-                break
-            fi
-            sudo rm -f "${swap_file}"
-        done
-    fi
-    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 vm.vfs_cache_pressure=200 vm.min_free_kbytes=131072 >/dev/null 2>&1 || true
     swapon --show || true
     free -h
 
@@ -278,6 +333,9 @@ keep_git_repos = {
     "system/netd",
     "vendor/lineage",
 }
+keep_git_repos.update(
+    p for p in os.environ.get("KEEP_GIT_REPOS", "").split() if p
+)
 
 proj_root = workdir / ".repo" / "projects"
 obj_root = workdir / ".repo" / "project-objects"
@@ -368,12 +426,20 @@ prune_prebuilts_bloat() {
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
 
-    # arm64-only build never links non-arm64 VNDK snapshots (~900 MiB) or LLDB debugger (~350 MiB).
+    # x86/x86_64/riscv64 VNDK snapshots are never linked by Samsung targets.
+    # 32-bit arm snapshots are only dropped for arm64-only builds (j3y17lte);
+    # a70q builds both ABIs and needs them.
     if [ -d "${WORKDIR}/prebuilts/vndk" ]; then
         find "${WORKDIR}/prebuilts/vndk" -type f -size +4k \
-            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
+            \( -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
             ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
+        if [ "${ARM64_ONLY}" = "true" ]; then
+            find "${WORKDIR}/prebuilts/vndk" -type f -size +4k \
+                -path "*/arm/*" \
+                ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                -exec truncate -s 0 {} + 2>/dev/null || true
+        fi
     fi
     if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
         find "${WORKDIR}/prebuilts/clang/host/linux-x86" -type f -size +1M \
@@ -392,10 +458,18 @@ prune_heavy_media_payloads() {
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
-        find "${WORKDIR}/external/chromium-webview/prebuilt" -type f -size +1M \
-            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" \) \
-            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
+        local wv_archs
+        if [ "${ARM64_ONLY}" = "true" ]; then
+            wv_archs='*/arm/* */x86/* */x86_64/*'
+        else
+            wv_archs='*/x86/* */x86_64/*'
+        fi
+        for wv_arch in ${wv_archs}; do
+            find "${WORKDIR}/external/chromium-webview/prebuilt" -type f -size +1M \
+                -path "${wv_arch}" \
+                ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                -exec truncate -s 0 {} + 2>/dev/null || true
+        done
     fi
     if [ -d "${WORKDIR}/cts" ]; then
         find "${WORKDIR}/cts" -type f -size +8k \
@@ -418,8 +492,9 @@ sync_tree() {
     repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --depth=1 --git-lfs --no-clone-bundle
 
     mkdir -p "${WORKDIR}/.repo/local_manifests"
-    cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
-        "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
+    rm -f "${WORKDIR}"/.repo/local_manifests/*_crdroid17.xml
+    cp -f "${META_DIR}/local_manifests/${DEVICE_MANIFEST}" \
+        "${WORKDIR}/.repo/local_manifests/${DEVICE_MANIFEST}"
 
     # Sync build metadata first so active clang/rust toolchains are detected accurately.
     local ALL_PROJECTS
@@ -466,28 +541,44 @@ sync_tree() {
     prune_git_for_unpatched_repos
     show_disk "after-full-sync-before-patches"
 
-    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
-    "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
-
-    if [ -f "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk" ] && \
-       ! grep -q "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO" "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"; then
-        echo "" >> "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"
-        echo "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true" >> "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"
+    if [ "${DEVICE}" = "a70q" ]; then
+        echo "[*] Applying a70q forward-port + compatible Android 17 patches..."
+        "${META_DIR}/patches/a70q/apply_a70q.sh" "${WORKDIR}"
+    else
+        echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
+        "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
     fi
 
-    if [ ! -d "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" ]; then
-        echo "[*] Cloning GCC 4.9 AArch64 kernel compiler..."
-        mkdir -p "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64"
-        git clone --depth=1 -b lineage-19.1 \
-            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
-            "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9"
+    # CI-only disk saving: strip Java debug info. It is set in the product
+    # makefile because Soong reads it at product-config time.
+    local product_mk=""
+    product_mk="$(grep -rlE '^PRODUCT_NAME[[:space:]]*:=' "${WORKDIR}/device/samsung/${DEVICE}"/*.mk 2>/dev/null | head -n1 || true)"
+    if [ -n "${product_mk}" ] && ! grep -q PRODUCT_MINIMIZE_JAVA_DEBUG_INFO "${product_mk}"; then
+        printf '\nPRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true\n' >> "${product_mk}"
+        echo "[*] Enabled PRODUCT_MINIMIZE_JAVA_DEBUG_INFO in ${product_mk#"${WORKDIR}/"}"
     fi
 
-    echo "[*] Extracting SM-J330F configs + 64-bit Mesa/Panfrost vendor tree..."
-    (
-        cd "${WORKDIR}/device/samsung/j3y17lte"
-        PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
-    )
+    if [ "${NEEDS_GCC49_KERNEL}" = "true" ]; then
+        if [ ! -d "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" ]; then
+            echo "[*] Cloning GCC 4.9 AArch64 kernel compiler..."
+            mkdir -p "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64"
+            git clone --depth=1 -b lineage-19.1 \
+                https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
+                "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9"
+        fi
+    else
+        echo "[*] Kernel builds with the prebuilt clang; no GCC 4.9 needed."
+    fi
+
+    if [ "${EXTRACT_BLOBS}" = "true" ]; then
+        echo "[*] Extracting j3y17lte configs + 64-bit Mesa/Panfrost vendor tree..."
+        (
+            cd "${WORKDIR}/device/samsung/${DEVICE}"
+            PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" "./extract-${DEVICE}-all.sh"
+        )
+    else
+        echo "[*] Using prebuilt ${DEVICE} vendor blobs (no extraction step)."
+    fi
 
     echo "[*] Pruning remaining .repo, .git metadata, extract temp, and non-build media payloads..."
     rm -rf "${WORKDIR}/vendor/samsung/tmp"
@@ -501,8 +592,8 @@ sync_tree() {
     show_disk "after-prune"
 }
 
-GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
-CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-arm64.tar.zst}"
+GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-${DEVICE}}"
+CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-${DEVICE}.tar.zst}"
 CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-4.5G}"
 RCLONE_REMOTE=""
 
@@ -690,8 +781,8 @@ upload_to_gdrive() {
 upload_github_release() {
     local files=("$@")
     local build_num="${GITHUB_RUN_NUMBER:-${CIRCLE_BUILD_NUM:-manual}}"
-    local tag="${RELEASE_TAG:-crdroid17-ci-${build_num}}"
-    local release_name="${RELEASE_NAME:-crDroid 17 SM-J330F CI #${build_num}}"
+    local tag="${RELEASE_TAG:-crdroid17-${DEVICE}-ci-${build_num}}"
+    local release_name="${RELEASE_NAME:-crDroid 17 ${DEVICE} CI #${build_num}}"
     local repo="${GITHUB_REPOSITORY:-${CIRCLE_PROJECT_USERNAME:-}/${CIRCLE_PROJECT_REPONAME:-}}"
     local sha="${GITHUB_SHA:-${CIRCLE_SHA1:-HEAD}}"
     local token="${GH_RELEASE_TOKEN:-${GITHUB_TOKEN:-}}"
@@ -723,7 +814,7 @@ upload_github_release() {
         resp="$(curl -fsSL -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Accept: application/vnd.github+json" \
-            -d "{\"tag_name\":\"${tag}\",\"name\":\"${release_name}\",\"body\":\"Automated arm64-only CI run #${build_num} (${sha}).\",\"prerelease\":true}" \
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"${release_name}\",\"body\":\"Automated ${DEVICE} CI run #${build_num} (${sha}).\",\"prerelease\":true}" \
             "https://api.github.com/repos/${repo}/releases" || true)"
     fi
 
@@ -820,13 +911,13 @@ build_rom() {
     set +u
     source build/envsetup.sh
     export USE_THINLTO_CACHE=false
-    if ! breakfast j3y17lte "${BUILD_VARIANT}" >"${ARTIFACTS_DIR}/breakfast.log" 2>&1; then
+    if ! breakfast "${DEVICE}" "${BUILD_VARIANT}" >"${ARTIFACTS_DIR}/breakfast.log" 2>&1; then
         cat "${ARTIFACTS_DIR}/breakfast.log"
         cp -f "${ARTIFACTS_DIR}/breakfast.log" "${ARTIFACTS_DIR}/build.log"
         return 1
     fi
     cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
-    echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    echo "[*] Phase 1: generating Soong/Kati ninja graph for ${DEVICE}-${BUILD_VARIANT} (--skip-ninja)..." | tee -a "${ARTIFACTS_DIR}/build.log"
     mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
     local soong_rc="${PIPESTATUS[0]}"
     if [ "${soong_rc}" -ne 0 ]; then
@@ -838,7 +929,7 @@ build_rom() {
     restore_ccache 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
     ccache -z >/dev/null 2>&1 || true
 
-    echo "[*] Phase 2: building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    echo "[*] Phase 2: building ${DEVICE}-${BUILD_VARIANT} with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
     ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
     mka bacon -j"${BUILD_JOBS}" 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
     local mka_rc="${PIPESTATUS[0]}"
@@ -851,7 +942,7 @@ build_rom() {
 
     show_disk "after-build"
 
-    local out_dir="${WORKDIR}/out/target/product/j3y17lte"
+    local out_dir="${WORKDIR}/out/target/product/${DEVICE}"
     local staged=()
     shopt -s nullglob
     local zips=("${out_dir}"/crDroidAndroid-*.zip)
@@ -882,6 +973,38 @@ build_rom() {
     echo "[+] Build & artifact staging completed cleanly!"
 }
 
+# Integration check that fits on a GitHub-hosted runner: resolve the product
+# config and generate the Soong/Kati graph with --skip-ninja, but compile
+# nothing. Catches missing repos, patch drift, product inheritance, module and
+# VINTF errors without a 6h+ full ROM build.
+analyze_rom() {
+    export PATH="${HOME}/bin:${PATH}"
+    mkdir -p "${ARTIFACTS_DIR}"
+    cd "${WORKDIR}"
+    export SKIP_ABI_CHECKS=true
+    export SOONG_NINJA=ninja
+    export SOONG_INCREMENTAL_ANALYSIS=false
+    : > "${ARTIFACTS_DIR}/analyze.log"
+    show_disk "before-analyze"
+
+    set +u
+    source build/envsetup.sh
+    if ! breakfast "${DEVICE}" "${BUILD_VARIANT}" >>"${ARTIFACTS_DIR}/analyze.log" 2>&1; then
+        cat "${ARTIFACTS_DIR}/analyze.log"
+        return 1
+    fi
+    echo "[*] Resolving product config and generating the Soong/Kati graph for ${DEVICE}-${BUILD_VARIANT} (--skip-ninja)..."
+    mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/analyze.log"
+    local rc="${PIPESTATUS[0]}"
+    set -u
+    show_disk "after-analyze"
+    if [ "${rc}" -ne 0 ]; then
+        echo "[-] Product/Soong analysis failed for ${DEVICE} (see analyze.log)" >&2
+        return "${rc}"
+    fi
+    echo "[+] Product config and Soong/Kati module graph resolved cleanly for ${DEVICE}."
+}
+
 collect_logs() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${ARTIFACTS_DIR}"
@@ -901,6 +1024,9 @@ collect_logs() {
     fi
     if [ -f "${ARTIFACTS_DIR}/build.log" ]; then
         tail -n 400 "${ARTIFACTS_DIR}/build.log" > "${ARTIFACTS_DIR}/build-tail.log" || true
+    fi
+    if [ -f "${ARTIFACTS_DIR}/analyze.log" ]; then
+        tail -n 400 "${ARTIFACTS_DIR}/analyze.log" > "${ARTIFACTS_DIR}/analyze-tail.log" || true
     fi
     if [ -f "${WORKDIR}/out/error.log" ]; then
         tail -n 400 "${WORKDIR}/out/error.log" > "${ARTIFACTS_DIR}/error-tail.log" || true
@@ -938,8 +1064,8 @@ collect_logs() {
             [ -s "${ARTIFACTS_DIR}/${lf}" ] && log_files+=("${ARTIFACTS_DIR}/${lf}")
         done
         if [ "${#log_files[@]}" -gt 0 ]; then
-            RELEASE_TAG="ci-latest-logs" \
-            RELEASE_NAME="crDroid 17 CI Latest Failure Logs" \
+            RELEASE_TAG="ci-latest-logs-${DEVICE}" \
+            RELEASE_NAME="crDroid 17 ${DEVICE} CI Latest Failure Logs" \
             REPLACE_RELEASE="true" \
             upload_github_release "${log_files[@]}" || true
         fi
@@ -954,10 +1080,11 @@ case "${1:-}" in
         mkdir -p "${ARTIFACTS_DIR}"
         sync_tree 2>&1 | tee "${ARTIFACTS_DIR}/sync.log"
         ;;
+    analyze) analyze_rom ;;
     build) build_rom ;;
     collect) collect_logs ;;
     *)
-        echo "Usage: $0 {prep|sync|build|collect}" >&2
+        echo "Usage: DEVICE={a70q|j3y17lte} $0 {prep|sync|analyze|build|collect}" >&2
         exit 2
         ;;
 esac
