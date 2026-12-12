@@ -16,7 +16,7 @@ META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-2}"
+BUILD_JOBS="${BUILD_JOBS:-1}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 DEVICE="${DEVICE:-a70q}"
@@ -224,6 +224,7 @@ prep() {
     # Reinstall a minimal JDK (reclaim_hosted_vm purged /usr/lib/jvm).
     # jvmcache needs a system JDK for passthrough when the AOSP prebuilt isn't
     # yet available (e.g. during analyze before sync completes).
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends \
         openjdk-17-jdk-headless 2>/dev/null || true
     sudo apt-get clean
@@ -244,34 +245,54 @@ prep() {
     chmod a+x "${HOME}/bin/repo"
     git lfs install || true
 
-    # --- jvmcache ---
+    # --- jvmcache (optional; degrades gracefully if unavailable) ---
     echo "[*] Installing jvmcache..."
     local jvmcache_dir="${HOME}/.jvmcache"
     mkdir -p "${jvmcache_dir}/bin"
-    if ! command -v jvmcache >/dev/null 2>&1 && [ ! -x "${jvmcache_dir}/jvmcache" ]; then
+    local jvmcache_ok=false
+    if [ ! -x "${jvmcache_dir}/jvmcache" ]; then
+        # Try prebuilt release first
         local jvmcache_url="https://github.com/rmp22/jvmcache/releases/latest/download/jvmcache-linux-amd64"
-        if ! curl -fsSL "${jvmcache_url}" -o "${jvmcache_dir}/jvmcache" 2>/dev/null; then
-            echo "[!] No prebuilt release found; building from source..."
-            sudo apt-get install -y --no-install-recommends rustc cargo 2>/dev/null || true
-            git clone --depth=1 https://github.com/rmp22/jvmcache.git /tmp/jvmcache-src
-            (cd /tmp/jvmcache-src && cargo build --release)
-            cp /tmp/jvmcache-src/target/release/jvmcache "${jvmcache_dir}/jvmcache"
-            rm -rf /tmp/jvmcache-src
+        if curl -fsSL "${jvmcache_url}" -o "${jvmcache_dir}/jvmcache" 2>/dev/null && [ -s "${jvmcache_dir}/jvmcache" ]; then
+            jvmcache_ok=true
+        else
+            rm -f "${jvmcache_dir}/jvmcache"
+            # Fall back to source build (needs rust toolchain)
+            echo "[!] No prebuilt jvmcache release found; attempting source build..."
+            sudo apt-get update 2>/dev/null || true
+            if sudo apt-get install -y --no-install-recommends rustc cargo 2>/dev/null; then
+                git clone --depth=1 https://github.com/rmp22/jvmcache.git /tmp/jvmcache-src 2>/dev/null || true
+                if (cd /tmp/jvmcache-src && cargo build --release 2>/dev/null); then
+                    cp /tmp/jvmcache-src/target/release/jvmcache "${jvmcache_dir}/jvmcache"
+                    jvmcache_ok=true
+                fi
+                rm -rf /tmp/jvmcache-src
+            else
+                echo "[!] Could not install Rust toolchain; skipping jvmcache (ccache will still work)."
+            fi
         fi
-        chmod +x "${jvmcache_dir}/jvmcache"
+    else
+        jvmcache_ok=true
     fi
-    # Create shim scripts that AOSP's ALTERNATE_* vars invoke
-    for tool in javac kotlinc kapt d8 r8; do
-        cat > "${jvmcache_dir}/bin/${tool}" << SHIM
+
+    if [ "${jvmcache_ok}" = "true" ] && [ -x "${jvmcache_dir}/jvmcache" ]; then
+        chmod +x "${jvmcache_dir}/jvmcache"
+        # Create shim scripts that AOSP's ALTERNATE_* vars invoke
+        for tool in javac kotlinc kapt d8 r8; do
+            cat > "${jvmcache_dir}/bin/${tool}" << SHIM
 #!/bin/sh
 exec "${jvmcache_dir}/jvmcache" -k "\${JVMCACHE_DIR:-${HOME}/.cache/jvmcache}" -- ${tool} "\$@"
 SHIM
-        chmod +x "${jvmcache_dir}/bin/${tool}"
-    done
-    export JVMCACHE_DIR="${HOME}/.cache/jvmcache"
-    export JVMCACHE_MAXSIZE=3072
-    mkdir -p "${JVMCACHE_DIR}"
-    echo "[*] jvmcache ready at ${jvmcache_dir}/ (cache: ${JVMCACHE_DIR}, max=${JVMCACHE_MAXSIZE}MB)"
+            chmod +x "${jvmcache_dir}/bin/${tool}"
+        done
+        export JVMCACHE_DIR="${HOME}/.cache/jvmcache"
+        export JVMCACHE_MAXSIZE=3072
+        mkdir -p "${JVMCACHE_DIR}"
+        echo "[*] jvmcache ready at ${jvmcache_dir}/ (cache: ${JVMCACHE_DIR}, max=${JVMCACHE_MAXSIZE}MB)"
+    else
+        echo "[!] jvmcache unavailable; continuing without it (ccache only)."
+        export JVMCACHE_DIR=""
+    fi
 
     show_disk "after-prep"
 }
@@ -515,7 +536,7 @@ prune_heavy_media_payloads() {
         [ -d "${ddir}" ] || continue
         find "${ddir}" -type f -size +16k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+    fi
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
         local wv_archs
         if [ "${ARM64_ONLY}" = "true" ]; then
@@ -723,9 +744,9 @@ EOF
 }
 
 setup_jvmcache() {
+    [ -x "${HOME}/.jvmcache/jvmcache" ] || return 0
     JVMCACHE_DIR="${JVMCACHE_DIR:-${HOME}/.cache/jvmcache}"
     mkdir -p "${JVMCACHE_DIR}"
-
     export ALTERNATE_JAVAC="${HOME}/.jvmcache/bin/javac"
     export ALTERNATE_KOTLINC="${HOME}/.jvmcache/bin/kotlinc"
     export ALTERNATE_D8="${HOME}/.jvmcache/bin/d8"
@@ -801,6 +822,8 @@ restore_ccache() {
 }
 
 restore_jvmcache() {
+    [ -x "${HOME}/.jvmcache/jvmcache" ] || return 0
+    [ -n "${JVMCACHE_DIR:-}" ] || return 0
     setup_rclone || return 0
     local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
     local remote_path="${remote_dir}/${JVMCACHE_ARCHIVE_NAME}"
@@ -872,6 +895,7 @@ save_ccache() {
 
 save_jvmcache() {
     [ -n "${JVMCACHE_DIR:-}" ] && [ -d "${JVMCACHE_DIR}" ] || return 0
+    [ -x "${HOME}/.jvmcache/jvmcache" ] || return 0
     setup_rclone || return 0
 
     local size_mb
@@ -999,8 +1023,8 @@ build_rom() {
     setup_jvmcache
 
     # Java heap caps: each javac/kotlinc/d8/r8 defaults to 1/4 physical RAM.
-    # On a 16 GiB runner that's ~4 GB per process; with -j2 that's 8 GB of JVM
-    # heap demand. Capping at 3g keeps total JVM heap under 6 GB.
+    # On a 16 GiB runner that's ~4 GB per process; with -j1 that's still 4 GB
+    # of JVM heap demand. Capping at 3g keeps total JVM heap bounded.
     export _JAVA_OPTIONS="-Xmx3g"
     export JDK_JAVAC_OPTIONS="-J-Xmx3g"
 
@@ -1093,8 +1117,10 @@ build_rom() {
     set -u
     echo "=== ccache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
     ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
-    echo "=== jvmcache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
-    "${HOME}/.jvmcache/jvmcache" -k "${JVMCACHE_DIR}" -- stats 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    if [ -x "${HOME}/.jvmcache/jvmcache" ] && [ -n "${JVMCACHE_DIR:-}" ]; then
+        echo "=== jvmcache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
+        "${HOME}/.jvmcache/jvmcache" -k "${JVMCACHE_DIR}" -- stats 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    fi
     if [ "${mka_rc}" -ne 0 ]; then
         return "${mka_rc}"
     fi
@@ -1118,7 +1144,7 @@ build_rom() {
     for img in boot.img recovery.img; do
         if [ -f "${out_dir}/${img}" ]; then
             cp -v "${out_dir}/${img}" "${ARTIFACTS_DIR}/"
-            staged+=("${ARTIFACTS_DIR}/${img}")
+            staged+=("${ARTIFACTS_DIR}/$(basename "${img}")")
         fi
     done
 
@@ -1159,9 +1185,11 @@ analyze_rom() {
     # Java heap cap for annotation processing / javac invocations during Soong
     export _JAVA_OPTIONS="-Xmx2g"
     export JDK_JAVAC_OPTIONS="-J-Xmx2g"
-    # jvmcache for annotation processors invoked during graph generation
-    export ALTERNATE_JAVAC="${HOME}/.jvmcache/bin/javac"
-    export ALTERNATE_KOTLINC="${HOME}/.jvmcache/bin/kotlinc"
+    # jvmcache for annotation processors invoked during graph generation (if available)
+    if [ -x "${HOME}/.jvmcache/jvmcache" ]; then
+        export ALTERNATE_JAVAC="${HOME}/.jvmcache/bin/javac"
+        export ALTERNATE_KOTLINC="${HOME}/.jvmcache/bin/kotlinc"
+    fi
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -1241,7 +1269,7 @@ analyze_rom() {
                 fail=1
             fi
             if [ "${TARGET_BUILD_VARIANT}" != "${BUILD_VARIANT}" ]; then
-                echo "[-] TARGET_BUILD_VARIANT=${TARGET_BUILD_VARIANT} but expected ${BUILD_VARIANT}" >&2
+                echo "[-] TARGET_BUILD_VARIANT=${BUILD_VARIANT} but expected ${BUILD_VARIANT}" >&2
                 fail=1
             fi
             # TARGET_OTA_ASSERT_DEVICE may be comma- or space-separated
