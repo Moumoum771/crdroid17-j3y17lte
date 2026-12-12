@@ -16,7 +16,7 @@ META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-4}"
+BUILD_JOBS="${BUILD_JOBS:-2}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 DEVICE="${DEVICE:-a70q}"
@@ -221,6 +221,14 @@ prep() {
     sudo apt-get clean
     sudo rm -rf /var/lib/apt/lists/*
 
+    # Reinstall a minimal JDK (reclaim_hosted_vm purged /usr/lib/jvm).
+    # jvmcache needs a system JDK for passthrough when the AOSP prebuilt isn't
+    # yet available (e.g. during analyze before sync completes).
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends \
+        openjdk-17-jdk-headless 2>/dev/null || true
+    sudo apt-get clean
+    sudo rm -rf /var/lib/apt/lists/*
+
     if ! command -v rclone >/dev/null 2>&1; then
         echo "[*] Installing rclone static binary..."
         mkdir -p "${HOME}/bin"
@@ -235,6 +243,35 @@ prep() {
     curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/bin/repo"
     chmod a+x "${HOME}/bin/repo"
     git lfs install || true
+
+    # --- jvmcache ---
+    echo "[*] Installing jvmcache..."
+    local jvmcache_dir="${HOME}/.jvmcache"
+    mkdir -p "${jvmcache_dir}/bin"
+    if ! command -v jvmcache >/dev/null 2>&1 && [ ! -x "${jvmcache_dir}/jvmcache" ]; then
+        local jvmcache_url="https://github.com/rmp22/jvmcache/releases/latest/download/jvmcache-linux-amd64"
+        if ! curl -fsSL "${jvmcache_url}" -o "${jvmcache_dir}/jvmcache" 2>/dev/null; then
+            echo "[!] No prebuilt release found; building from source..."
+            sudo apt-get install -y --no-install-recommends rustc cargo 2>/dev/null || true
+            git clone --depth=1 https://github.com/rmp22/jvmcache.git /tmp/jvmcache-src
+            (cd /tmp/jvmcache-src && cargo build --release)
+            cp /tmp/jvmcache-src/target/release/jvmcache "${jvmcache_dir}/jvmcache"
+            rm -rf /tmp/jvmcache-src
+        fi
+        chmod +x "${jvmcache_dir}/jvmcache"
+    fi
+    # Create shim scripts that AOSP's ALTERNATE_* vars invoke
+    for tool in javac kotlinc kapt d8 r8; do
+        cat > "${jvmcache_dir}/bin/${tool}" << SHIM
+#!/bin/sh
+exec "${jvmcache_dir}/jvmcache" -k "\${JVMCACHE_DIR:-${HOME}/.cache/jvmcache}" -- ${tool} "\$@"
+SHIM
+        chmod +x "${jvmcache_dir}/bin/${tool}"
+    done
+    export JVMCACHE_DIR="${HOME}/.cache/jvmcache"
+    export JVMCACHE_MAXSIZE=3072
+    mkdir -p "${JVMCACHE_DIR}"
+    echo "[*] jvmcache ready at ${jvmcache_dir}/ (cache: ${JVMCACHE_DIR}, max=${JVMCACHE_MAXSIZE}MB)"
 
     show_disk "after-prep"
 }
@@ -410,6 +447,28 @@ prune_prebuilts_bloat() {
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
 
+    # prebuilts/sdk — never used for ROM builds (only for SDK/NDK consumers)
+    if [ -d "${WORKDIR}/prebuilts/sdk" ]; then
+        find "${WORKDIR}/prebuilts/sdk" -type f -size +64k \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+
+    # prebuilts/gdb — debugger, never invoked during mka bacon
+    if [ -d "${WORKDIR}/prebuilts/gdb" ]; then
+        find "${WORKDIR}/prebuilts/gdb" -type f -size +64k \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+
+    # prebuilts/misc: keep only Java/Kotlin tooling JARs; truncate everything else
+    if [ -d "${WORKDIR}/prebuilts/misc" ]; then
+        find "${WORKDIR}/prebuilts/misc" -type f -size +256k \
+            ! -path "*/java/*" ! -path "*/kotlin/*" \
+            ! -name "*.jar" ! -name "*.class" \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+
     # SKIP_ABI_CHECKS=true never consumes .lsdump ABI snapshots (mostly <256 KB, ~4 GiB total).
     if [ -d "${WORKDIR}/prebuilts/abi-dumps" ]; then
         find "${WORKDIR}/prebuilts/abi-dumps" -type f -size +4k \
@@ -456,7 +515,7 @@ prune_heavy_media_payloads() {
         [ -d "${ddir}" ] || continue
         find "${ddir}" -type f -size +16k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+    fi
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
         local wv_archs
         if [ "${ARM64_ONLY}" = "true" ]; then
@@ -471,6 +530,14 @@ prune_heavy_media_payloads() {
                 -exec truncate -s 0 {} + 2>/dev/null || true
         done
     fi
+
+    # external/chromium source — never compiled when using prebuilt WebView
+    if [ -d "${WORKDIR}/external/chromium" ]; then
+        find "${WORKDIR}/external/chromium" -type f -size +64k \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+
     if [ -d "${WORKDIR}/cts" ]; then
         find "${WORKDIR}/cts" -type f -size +8k \
             \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \
@@ -535,10 +602,12 @@ sync_tree() {
 
     sync_batch "src-fw-system-art" "${SRC_FW_SYS_ART[@]}"
     prune_git_for_unpatched_repos
+    prune_heavy_media_payloads
     show_disk "after-src-batch2-prune"
 
     sync_batch "src-packages-hw-rest" "${SRC_REST[@]}"
     prune_git_for_unpatched_repos
+    prune_heavy_media_payloads
     show_disk "after-full-sync-before-patches"
 
     if [ "${DEVICE}" = "a70q" ]; then
@@ -595,6 +664,7 @@ sync_tree() {
 GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-${DEVICE}}"
 CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-${DEVICE}.tar.zst}"
 CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-4.5G}"
+JVMCACHE_ARCHIVE_NAME="${JVMCACHE_ARCHIVE_NAME:-jvmcache-${DEVICE}.tar.zst}"
 RCLONE_REMOTE=""
 
 setup_rclone() {
@@ -650,6 +720,19 @@ hash_dir = false
 EOF
     ccache --set-config=cache_dir="${CCACHE_DIR}" >/dev/null 2>&1 || true
     echo "[*] ccache enabled at $(ccache -k cache_dir 2>/dev/null || echo "${CCACHE_DIR}") (max_size=${CCACHE_MAXSIZE}, zstd)."
+}
+
+setup_jvmcache() {
+    JVMCACHE_DIR="${JVMCACHE_DIR:-${HOME}/.cache/jvmcache}"
+    mkdir -p "${JVMCACHE_DIR}"
+
+    export ALTERNATE_JAVAC="${HOME}/.jvmcache/bin/javac"
+    export ALTERNATE_KOTLINC="${HOME}/.jvmcache/bin/kotlinc"
+    export ALTERNATE_D8="${HOME}/.jvmcache/bin/d8"
+    export ALTERNATE_R8="${HOME}/.jvmcache/bin/r8"
+    export JVMCACHE_DIR
+    export JVMCACHE_MAXSIZE="${JVMCACHE_MAXSIZE:-3072}"
+    echo "[*] jvmcache active (cache: ${JVMCACHE_DIR}, max=${JVMCACHE_MAXSIZE}MB)."
 }
 
 shrink_swapfile_for_ninja() {
@@ -717,6 +800,33 @@ restore_ccache() {
     rm -f "${tmp_tar}"
 }
 
+restore_jvmcache() {
+    setup_rclone || return 0
+    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+    local remote_path="${remote_dir}/${JVMCACHE_ARCHIVE_NAME}"
+    local tmp_tar="$(dirname "${JVMCACHE_DIR}")/${JVMCACHE_ARCHIVE_NAME}"
+
+    if ! rclone lsf "${remote_dir}/" --include "${JVMCACHE_ARCHIVE_NAME}" 2>/dev/null | grep -qx "${JVMCACHE_ARCHIVE_NAME}"; then
+        echo "[*] No warm ${JVMCACHE_ARCHIVE_NAME} on Google Drive yet (cold jvmcache run)."
+        return 0
+    fi
+
+    echo "[*] Downloading warm ${JVMCACHE_ARCHIVE_NAME} from Google Drive..."
+    rm -f "${tmp_tar}"
+    if rclone copyto --retries=3 --transfers=4 "${remote_path}" "${tmp_tar}" && [ -s "${tmp_tar}" ]; then
+        if tar --zstd -xf "${tmp_tar}" -C "${JVMCACHE_DIR}"; then
+            touch "${JVMCACHE_DIR}/.restored_marker"
+            echo "[+] Restored warm jvmcache ($(du -sh "${JVMCACHE_DIR}" | awk '{print $1}'))."
+        else
+            echo "[!] Failed extracting ${JVMCACHE_ARCHIVE_NAME}; starting with empty jvmcache."
+            rm -rf "${JVMCACHE_DIR:?}"/*
+        fi
+    else
+        echo "[!] Download failed for ${JVMCACHE_ARCHIVE_NAME}; continuing with cold jvmcache."
+    fi
+    rm -f "${tmp_tar}"
+}
+
 save_ccache() {
     [ -n "${CCACHE_DIR:-}" ] && [ -d "${CCACHE_DIR}" ] || return 0
     setup_rclone || return 0
@@ -756,6 +866,44 @@ save_ccache() {
         fi
     else
         echo "[!] Failed creating ${tmp_tar}; skipping Google Drive ccache upload."
+    fi
+    rm -f "${tmp_tar}"
+}
+
+save_jvmcache() {
+    [ -n "${JVMCACHE_DIR:-}" ] && [ -d "${JVMCACHE_DIR}" ] || return 0
+    setup_rclone || return 0
+
+    local size_mb
+    size_mb="$(du -sm "${JVMCACHE_DIR}" 2>/dev/null | awk '{print $1+0}')"
+    if [ "${size_mb}" -lt 32 ]; then
+        echo "[*] jvmcache size (${size_mb} MiB) too small to upload."
+        return 0
+    fi
+
+    if [ -f "${JVMCACHE_DIR}/.restored_marker" ]; then
+        local changed
+        changed="$(find "${JVMCACHE_DIR}" -type f -newer "${JVMCACHE_DIR}/.restored_marker" ! -name '.restored_marker' ! -name '*.lock' -print -quit 2>/dev/null || true)"
+        if [ -z "${changed}" ]; then
+            echo "[*] jvmcache unchanged since Google Drive restore; skipping re-upload."
+            return 0
+        fi
+    fi
+
+    local tmp_tar="$(dirname "${JVMCACHE_DIR}")/${JVMCACHE_ARCHIVE_NAME}"
+    rm -f "${tmp_tar}" "${JVMCACHE_DIR}/.restored_marker"
+    echo "[*] Packing jvmcache (${size_mb} MiB) with zstd for Google Drive..."
+    if tar -I "zstd -T0 -1" -cf "${tmp_tar}" -C "${JVMCACHE_DIR}" .; then
+        local remote_path="${RCLONE_REMOTE}${GDRIVE_FOLDER}/${JVMCACHE_ARCHIVE_NAME}"
+        echo "[*] Uploading ${JVMCACHE_ARCHIVE_NAME} ($(du -sh "${tmp_tar}" | awk '{print $1}')) to Google Drive..."
+        rclone mkdir "${RCLONE_REMOTE}${GDRIVE_FOLDER}" >/dev/null 2>&1 || true
+        if rclone copyto --retries=3 --transfers=4 --drive-chunk-size=64M "${tmp_tar}" "${remote_path}"; then
+            echo "[+] Warm jvmcache saved to ${remote_path}"
+        else
+            echo "[!] Failed uploading ${JVMCACHE_ARCHIVE_NAME} to Google Drive."
+        fi
+    else
+        echo "[!] Failed creating ${tmp_tar}; skipping Google Drive jvmcache upload."
     fi
     rm -f "${tmp_tar}"
 }
@@ -848,6 +996,14 @@ build_rom() {
     cd "${WORKDIR}"
 
     setup_ccache
+    setup_jvmcache
+
+    # Java heap caps: each javac/kotlinc/d8/r8 defaults to 1/4 physical RAM.
+    # On a 16 GiB runner that's ~4 GB per process; with -j2 that's 8 GB of JVM
+    # heap demand. Capping at 3g keeps total JVM heap under 6 GB.
+    export _JAVA_OPTIONS="-Xmx3g"
+    export JDK_JAVAC_OPTIONS="-J-Xmx3g"
+
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
@@ -927,6 +1083,7 @@ build_rom() {
 
     shrink_swapfile_for_ninja 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
     restore_ccache 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    restore_jvmcache 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
     ccache -z >/dev/null 2>&1 || true
 
     echo "[*] Phase 2: building ${DEVICE}-${BUILD_VARIANT} with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
@@ -936,6 +1093,8 @@ build_rom() {
     set -u
     echo "=== ccache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
     ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    echo "=== jvmcache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
+    "${HOME}/.jvmcache/jvmcache" -k "${JVMCACHE_DIR}" -- stats 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
     if [ "${mka_rc}" -ne 0 ]; then
         return "${mka_rc}"
     fi
@@ -996,7 +1155,13 @@ analyze_rom() {
     # cap the heap and protect the runner exactly like build_rom does.
     export GOGC=25
     export GOMEMLIMIT=8GiB
-    export GOMAXPROCS="${BUILD_JOBS:-4}"
+    export GOMAXPROCS=2
+    # Java heap cap for annotation processing / javac invocations during Soong
+    export _JAVA_OPTIONS="-Xmx2g"
+    export JDK_JAVAC_OPTIONS="-J-Xmx2g"
+    # jvmcache for annotation processors invoked during graph generation
+    export ALTERNATE_JAVAC="${HOME}/.jvmcache/bin/javac"
+    export ALTERNATE_KOTLINC="${HOME}/.jvmcache/bin/kotlinc"
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -1119,6 +1284,9 @@ collect_logs() {
         if [ -n "${CCACHE_DIR:-}" ] && command -v ccache >/dev/null 2>&1; then
             CCACHE_DIR="${CCACHE_DIR}" ccache -s 2>/dev/null || true
         fi
+        if [ -n "${JVMCACHE_DIR:-}" ] && [ -x "${HOME}/.jvmcache/jvmcache" ]; then
+            "${HOME}/.jvmcache/jvmcache" -k "${JVMCACHE_DIR}" -- stats 2>/dev/null || true
+        fi
         ls -lh "${ARTIFACTS_DIR}" 2>/dev/null || true
     } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
 
@@ -1175,6 +1343,7 @@ collect_logs() {
     fi
 
     save_ccache || true
+    save_jvmcache || true
 }
 
 case "${1:-}" in
@@ -1190,4 +1359,4 @@ case "${1:-}" in
         echo "Usage: DEVICE={a70q|j3y17lte} $0 {prep|sync|analyze|build|collect}" >&2
         exit 2
         ;;
-esac
+esac   
