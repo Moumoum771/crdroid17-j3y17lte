@@ -1079,11 +1079,13 @@ analyze_rom() {
                 echo "[-] TARGET_BUILD_VARIANT=${TARGET_BUILD_VARIANT} but expected ${BUILD_VARIANT}" >&2
                 fail=1
             fi
-            case " ${TARGET_OTA_ASSERT_DEVICE} " in
-                *" ${DEVICE} "*) ;;
-                *) echo "[-] TARGET_OTA_ASSERT_DEVICE=${TARGET_OTA_ASSERT_DEVICE// /,} does not list ${DEVICE} (OTAs would refuse this build)" >&2
-                   fail=1 ;;
-            esac
+            # TARGET_OTA_ASSERT_DEVICE may be comma- or space-separated
+            # (j3y17lte uses "j3y17lte,j3y17lteser,...", a70q just "a70q").
+            if ! printf '%s\n' "${TARGET_OTA_ASSERT_DEVICE}" | tr ', ' '\n\n' \
+                    | grep -Fxq -- "${DEVICE}"; then
+                echo "[-] TARGET_OTA_ASSERT_DEVICE=${TARGET_OTA_ASSERT_DEVICE} does not list ${DEVICE} (OTAs would refuse this build)" >&2
+                fail=1
+            fi
             if [ "${DEVICE}" = "a70q" ] && [ "${TARGET_BOARD_PLATFORM}" != "sm6150" ]; then
                 echo "[-] TARGET_BOARD_PLATFORM=${TARGET_BOARD_PLATFORM} but a70q is sm6150" >&2
                 fail=1
