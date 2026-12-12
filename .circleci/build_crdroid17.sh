@@ -1044,10 +1044,54 @@ analyze_rom() {
     else
         echo "[*] ${mem_gb} GiB RAM is not enough for the full A17 module graph;"
         echo "[*] resolving the Kati product config only (set ANALYZE_SOONG=1 to force the Soong stage)."
-        build/soong/soong_ui.bash --dumpvars-mode \
-            --vars="TARGET_DEVICE TARGET_PRODUCT TARGET_RELEASE TARGET_BOARD_PLATFORM PRODUCT_NAME DEVICE_PACKAGE_OVERLAYS TARGET_KERNEL_SOURCE TARGET_KERNEL_CONFIG TARGET_KERNEL_CLANG_COMPILE BOARD_KERNEL_IMAGE_NAME TARGET_OTA_ASSERT_DEVICE" \
-            2>&1 | tee -a "${ARTIFACTS_DIR}/analyze.log"
-        rc="${PIPESTATUS[0]}"
+        # Keep stdout pure shell syntax so it can be sourced for the assertions
+        # below; stderr (kati/soong warnings) goes to the log and the console.
+        local dump="${ARTIFACTS_DIR}/product-config.env" dump_err="${ARTIFACTS_DIR}/product-config.err"
+        if build/soong/soong_ui.bash --dumpvars-mode \
+            --vars="TARGET_DEVICE TARGET_PRODUCT PLATFORM_VERSION PLATFORM_VERSION_CODENAME CR_VERSION TARGET_BUILD_VARIANT TARGET_BOARD_PLATFORM PRODUCT_NAME DEVICE_PACKAGE_OVERLAYS PRODUCT_SOONG_NAMESPACES TARGET_KERNEL_SOURCE TARGET_KERNEL_CONFIG TARGET_KERNEL_CLANG_COMPILE BOARD_KERNEL_IMAGE_NAME TARGET_OTA_ASSERT_DEVICE" \
+            >"${dump}" 2>"${dump_err}"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        tee -a "${ARTIFACTS_DIR}/analyze.log" <"${dump}"
+        cat "${dump_err}" | tee -a "${ARTIFACTS_DIR}/analyze.log" >&2
+        if [ "${rc}" -eq 0 ]; then
+            # shellcheck disable=SC1090
+            source "${dump}"
+            local v val fail=0
+            for v in TARGET_DEVICE TARGET_PRODUCT TARGET_BOARD_PLATFORM TARGET_KERNEL_CONFIG TARGET_KERNEL_SOURCE BOARD_KERNEL_IMAGE_NAME PLATFORM_VERSION; do
+                val="${!v:-}"
+                if [ -z "${val}" ]; then
+                    echo "[-] ${v} resolved to an empty value for ${DEVICE}" >&2
+                    fail=1
+                fi
+            done
+            if [ "${TARGET_PRODUCT}" != "lineage_${DEVICE}" ]; then
+                echo "[-] TARGET_PRODUCT=${TARGET_PRODUCT} but expected lineage_${DEVICE}" >&2
+                fail=1
+            fi
+            if [ "${TARGET_DEVICE}" != "${DEVICE}" ]; then
+                echo "[-] TARGET_DEVICE=${TARGET_DEVICE} but expected ${DEVICE}" >&2
+                fail=1
+            fi
+            if [ "${TARGET_BUILD_VARIANT}" != "${BUILD_VARIANT}" ]; then
+                echo "[-] TARGET_BUILD_VARIANT=${TARGET_BUILD_VARIANT} but expected ${BUILD_VARIANT}" >&2
+                fail=1
+            fi
+            case " ${TARGET_OTA_ASSERT_DEVICE} " in
+                *" ${DEVICE} "*) ;;
+                *) echo "[-] TARGET_OTA_ASSERT_DEVICE=${TARGET_OTA_ASSERT_DEVICE// /,} does not list ${DEVICE} (OTAs would refuse this build)" >&2
+                   fail=1 ;;
+            esac
+            if [ "${DEVICE}" = "a70q" ] && [ "${TARGET_BOARD_PLATFORM}" != "sm6150" ]; then
+                echo "[-] TARGET_BOARD_PLATFORM=${TARGET_BOARD_PLATFORM} but a70q is sm6150" >&2
+                fail=1
+            fi
+            if [ "${fail}" -ne 0 ]; then
+                rc=1
+            fi
+        fi
     fi
     set -u
     show_disk "after-analyze"
