@@ -65,7 +65,7 @@ jobs:
     name: Analyze (product config + Soong/Kati, no compile)
     if: inputs.mode == 'analyze'
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 340
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +94,7 @@ jobs:
 
       - name: Analyze product config and Soong/Kati graph
         id: analyze_step
-        timeout-minutes: 90
+        timeout-minutes: 150
         run: .circleci/build_crdroid17.sh analyze
 
       - name: Collect diagnostics

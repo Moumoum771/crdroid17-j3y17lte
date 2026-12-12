@@ -984,8 +984,35 @@ analyze_rom() {
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
+    # Soong (Go) and Kati peak at several GiB while resolving the full product.
+    # On a 16 GiB hosted VM the runner daemon is the first OOM victim, which
+    # shows up as "the hosted runner lost communication with the server", so
+    # cap the heap and protect the runner exactly like build_rom does.
+    export GOGC=25
+    export GOMEMLIMIT=8GiB
+    export GOMAXPROCS="${BUILD_JOBS:-4}"
+    if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
+        export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
+    fi
+    for rpid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
+        echo -900 | sudo tee "/proc/${rpid}/oom_score_adj" >/dev/null 2>&1 || true
+        sudo renice -n -10 -p "${rpid}" >/dev/null 2>&1 || true
+    done
+    sync
+    echo 1 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
+
     : > "${ARTIFACTS_DIR}/analyze.log"
     show_disk "before-analyze"
+
+    # Heartbeat so a dying runner still leaves a memory/disk trend in the log.
+    (
+        while true; do
+            echo "[heartbeat $(date -u +%H:%M:%SZ)] $(free -m | awk '/Mem:/{printf "mem_used=%sM avail=%sM", $3, $7} /Swap:/{printf " swap_used=%sM/%sM", $3, $2}') $(df -h "${WORKDIR}" | awk 'NR==2{printf "disk_avail=%s", $4}')"
+            sleep 60
+        done
+    ) &
+    ANALYZE_HB_PID="$!"
+    trap 'kill "${ANALYZE_HB_PID:-}" 2>/dev/null || true' EXIT
 
     set +u
     source build/envsetup.sh
