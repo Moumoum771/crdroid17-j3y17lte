@@ -3,10 +3,12 @@ name: Build crDroid 17
 # Two modes, both kicked off by hand (nothing here runs on push; push/PR
 # validation lives in ci.yml):
 #
-#   analyze  resolve the product config and generate the Soong/Kati graph with
-#            --skip-ninja (no compile). Fits a GitHub-hosted runner (~2-3 h) and
-#            catches missing repos, patch drift, product inheritance and
-#            module/VINTF errors.
+#   analyze  resolve the product config and, when the host has >= 32 GiB RAM,
+#            generate the full Soong/Kati graph with --skip-ninja (no compile).
+#            On a 16 GiB hosted runner only the Kati product config is resolved
+#            (the A17 module graph needs more than 32 GiB RAM+swap). Catches
+#            missing repos, patch drift, product inheritance, BoardConfig
+#            include and module/VINTF errors.
 #   full     complete ROM compile + ZIP. Needs a self-hosted runner: a full
 #            crDroid 17 build does not fit 4 vCPU / 16 GiB / 6 h / ~80 GB.
 
@@ -92,7 +94,7 @@ jobs:
         timeout-minutes: 200
         run: .circleci/build_crdroid17.sh sync
 
-      - name: Analyze product config and Soong/Kati graph
+      - name: Analyze product config (and Soong/Kati graph when RAM allows)
         id: analyze_step
         timeout-minutes: 150
         run: .circleci/build_crdroid17.sh analyze

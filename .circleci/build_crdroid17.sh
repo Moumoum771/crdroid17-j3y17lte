@@ -973,10 +973,16 @@ build_rom() {
     echo "[+] Build & artifact staging completed cleanly!"
 }
 
-# Integration check that fits on a GitHub-hosted runner: resolve the product
-# config and generate the Soong/Kati graph with --skip-ninja, but compile
-# nothing. Catches missing repos, patch drift, product inheritance, module and
-# VINTF errors without a 6h+ full ROM build.
+# Integration check: resolve the product config, and (when the host has enough
+# RAM) generate the full Soong/Kati graph with --skip-ninja, compiling nothing.
+# Catches missing repos, patch drift, product inheritance, BoardConfig/include
+# errors and module/VINTF errors without a 6h+ full ROM build.
+#
+# Memory: the full A17 module graph peaks above 32 GiB of RAM+swap on a hosted
+# 16 GiB runner (measured: swap full at 17.4 GiB, then the runner was killed),
+# so the Soong stage is skipped below 32 GiB and only the Kati product config
+# (which is what this repo actually changes) is resolved. Set ANALYZE_SOONG=1
+# to force it, or 0 to skip it.
 analyze_rom() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${ARTIFACTS_DIR}"
@@ -1001,6 +1007,15 @@ analyze_rom() {
     sync
     echo 1 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
+    local mem_gb
+    mem_gb="$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo)"
+    local soong_stage="${ANALYZE_SOONG:-auto}"
+    case "${soong_stage}" in
+        auto) if [ "${mem_gb}" -ge 32 ]; then soong_stage=1; else soong_stage=0; fi ;;
+        true|yes|on) soong_stage=1 ;;
+        false|no|off) soong_stage=0 ;;
+    esac
+
     : > "${ARTIFACTS_DIR}/analyze.log"
     show_disk "before-analyze"
 
@@ -1020,16 +1035,31 @@ analyze_rom() {
         cat "${ARTIFACTS_DIR}/analyze.log"
         return 1
     fi
-    echo "[*] Resolving product config and generating the Soong/Kati graph for ${DEVICE}-${BUILD_VARIANT} (--skip-ninja)..."
-    mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/analyze.log"
-    local rc="${PIPESTATUS[0]}"
+
+    local rc=0
+    if [ "${soong_stage}" = "1" ]; then
+        echo "[*] Resolving product config and generating the full Soong/Kati graph (--skip-ninja, ${mem_gb} GiB RAM)..."
+        mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/analyze.log"
+        rc="${PIPESTATUS[0]}"
+    else
+        echo "[*] ${mem_gb} GiB RAM is not enough for the full A17 module graph;"
+        echo "[*] resolving the Kati product config only (set ANALYZE_SOONG=1 to force the Soong stage)."
+        build/soong/soong_ui.bash --dumpvars-mode \
+            --vars="TARGET_DEVICE TARGET_PRODUCT TARGET_RELEASE TARGET_BOARD_PLATFORM PRODUCT_NAME DEVICE_PACKAGE_OVERLAYS TARGET_KERNEL_SOURCE TARGET_KERNEL_CONFIG TARGET_KERNEL_CLANG_COMPILE BOARD_KERNEL_IMAGE_NAME TARGET_OTA_ASSERT_DEVICE" \
+            2>&1 | tee -a "${ARTIFACTS_DIR}/analyze.log"
+        rc="${PIPESTATUS[0]}"
+    fi
     set -u
     show_disk "after-analyze"
     if [ "${rc}" -ne 0 ]; then
-        echo "[-] Product/Soong analysis failed for ${DEVICE} (see analyze.log)" >&2
+        echo "[-] Product config analysis failed for ${DEVICE} (see analyze.log)" >&2
         return "${rc}"
     fi
-    echo "[+] Product config and Soong/Kati module graph resolved cleanly for ${DEVICE}."
+    if [ "${soong_stage}" = "1" ]; then
+        echo "[+] Product config and Soong/Kati module graph resolved cleanly for ${DEVICE}."
+    else
+        echo "[+] Kati product config, BoardConfig includes and device makefiles resolved cleanly for ${DEVICE}."
+    fi
 }
 
 collect_logs() {
