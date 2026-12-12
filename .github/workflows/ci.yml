@@ -136,14 +136,20 @@ jobs:
         run: |
           PROBE="${RUNNER_TEMP}/patch-probe"
           mkdir -p "${PROBE}"
-          # Pinned to the exact commit the patch was generated against; the
-          # branch head may move, the pin must not.
-          pin=6fd8cb6
-          git init -q "${PROBE}/sm6150-common"
-          git -C "${PROBE}/sm6150-common" remote add origin \
-            https://github.com/a70q-lineage/android_device_samsung_sm6150-common.git
-          git -C "${PROBE}/sm6150-common" fetch -q --depth 1 origin "${pin}"
-          git -C "${PROBE}/sm6150-common" checkout -q FETCH_HEAD
+          # Pinned to the exact commit the patch was generated against. GitHub
+          # cannot serve arbitrary SHAs, so fetch the branch and compare: if the
+          # branch moved, the patch must be re-verified and the pin updated.
+          pin=6fd8cb647490318c67e5e9ca2eaa51895b5ee689
+          remote=https://github.com/a70q-lineage/android_device_samsung_sm6150-common.git
+          branch=lineage-22.2
+          tip="$(git ls-remote "${remote}" "refs/heads/${branch}" | cut -f1)"
+          if [ "${tip}" != "${pin}" ]; then
+            echo "[-] ${branch} moved: tip ${tip}, pinned ${pin}"
+            echo "    Re-verify patches/a70q/a70q-sm6150-common-a17-forward-port.patch"
+            echo "    and update the pin in this workflow."
+            exit 1
+          fi
+          git clone -q --depth 1 -b "${branch}" "${remote}" "${PROBE}/sm6150-common"
           git -C "${PROBE}/sm6150-common" log -1 --format='pinned sm6150-common = %H %s'
           git -C "${PROBE}/sm6150-common" apply \
             "${GITHUB_WORKSPACE}/patches/a70q/a70q-sm6150-common-a17-forward-port.patch"
