@@ -5,7 +5,8 @@ name: Validate
 #   - manifests are valid XML and every project/revision still exists upstream
 #   - every patch still applies to the branch it targets upstream
 #
-# The a70q patches are checked against the live crDroid 17.0 HEAD, so the weekly
+# The patches are checked against the live crDroid 17.0 HEAD (and the exact
+# upstream refs the manifest resolves for the non-forked paths), so the weekly
 # run also catches upstream drift before it breaks a multi-hour build.
 # Full ROM builds live in build.yml (self-hosted only).
 
@@ -156,7 +157,7 @@ jobs:
           echo "[OK] forward port applies to ${pin}"
           git -C "${PROBE}/sm6150-common" diff --stat | tail -n 3
 
-      - name: a70q platform patches apply to crDroid 17.0 HEAD
+      - name: Platform patches apply to crDroid 17.0 HEAD
         run: |
           PROBE="${RUNNER_TEMP}/patch-probe"
           mkdir -p "${PROBE}"
@@ -188,9 +189,23 @@ jobs:
               bad=1
             fi
           }
+          # Shared by both patch profiles (PATCH_PROFILE=a70q|j3y17lte).
           check build/soong https://github.com/crdroidandroid/android_build_soong.git 17.0 build_soong.patch
           check frameworks/base https://github.com/crdroidandroid/android_frameworks_base.git 17.0 frameworks_base.patch
           check vendor/lineage https://github.com/crdroidandroid/android_vendor_crdroid.git 17.0 vendor_lineage.patch
+          # j3y17lte-only additions: the 3.18 / legacy-platform compatibility set.
+          # These paths are not forked by crDroid, so use the repos and refs the
+          # crDroid 17.0 manifest actually resolves (default.xml: remote github
+          # fetch=".." -> LineageOS forks at lineage-24.0, remote aosp ->
+          # refs/tags/android-17.0.0_r1).
+          check device/lineage/sepolicy https://github.com/LineageOS/android_device_lineage_sepolicy.git lineage-24.0 device_lineage_sepolicy.patch
+          check frameworks/native https://github.com/crdroidandroid/android_frameworks_native.git 17.0 frameworks_native.patch
+          check packages/apps/Settings https://github.com/crdroidandroid/android_packages_apps_Settings.git 17.0 packages_apps_Settings.patch
+          check packages/modules/Connectivity https://github.com/crdroidandroid/android_packages_modules_Connectivity.git 17.0 packages_modules_Connectivity.patch
+          check packages/modules/DnsResolver https://android.googlesource.com/platform/packages/modules/DnsResolver android-17.0.0_r1 packages_modules_DnsResolver.patch
+          check packages/modules/UprobeStats https://android.googlesource.com/platform/packages/modules/UprobeStats android-17.0.0_r1 packages_modules_UprobeStats.patch
+          check system/bpf https://github.com/LineageOS/android_system_bpf.git lineage-24.0 system_bpf.patch
+          check system/netd https://github.com/LineageOS/android_system_netd.git lineage-24.0 system_netd.patch
           exit "${bad}"
 
       - name: Patch profiles reference existing files
